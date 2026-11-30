@@ -63,7 +63,7 @@ impl syn::parse::Parse for ToolsetAttrs {
 }
 
 pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
-  let impl_block = parse_macro_input!(item as ItemImpl);
+  let mut impl_block = parse_macro_input!(item as ItemImpl);
 
   let ToolsetAttrs {
     casing,
@@ -117,6 +117,11 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
 
   for impl_item in &impl_block.items {
     let ImplItem::Fn(method) = impl_item else { continue };
+
+    let hidden = match parse_tool_attr(&method.attrs) {
+      Ok(h) => h,
+      Err(e) => return e.to_compile_error().into(),
+    };
 
     let self_receiver = method.sig.inputs.first().and_then(|arg| match arg {
       FnArg::Receiver(r) => Some(r),
@@ -196,13 +201,15 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
       call_args.push(quote! { args.#name });
     }
 
-    descriptors.push(quote! {
-      ::kiruklaw_agent_loop::tools::AgentToolDescriptor::new(
-        #tool_name,
-        #tool_desc,
-        #args_ident::tool_args(),
-      )
-    });
+    if !hidden {
+      descriptors.push(quote! {
+        ::kiruklaw_agent_loop::tools::AgentToolDescriptor::new(
+          #tool_name,
+          #tool_desc,
+          #args_ident::tool_args(),
+        )
+      });
+    }
 
     let casing_str = casing.as_str();
     let serde_attr = casing.to_serde_rename()
@@ -238,6 +245,12 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
         })
       }
     });
+  }
+
+  for impl_item in &mut impl_block.items {
+    if let ImplItem::Fn(method) = impl_item {
+      method.attrs.retain(|attr| !is_tool_attr_path(attr.path()));
+    }
   }
 
   let handle_self_tok = match readonly {
@@ -419,6 +432,28 @@ fn parse_arg_descriptions(doc_lines: &[String]) -> HashMap<String, String> {
     }
   }
   descs
+}
+
+fn is_tool_attr_path(path: &Path) -> bool {
+  path.is_ident("tool") || path.segments.last().is_some_and(|seg| seg.ident == "tool")
+}
+
+fn parse_tool_attr(attrs: &[Attribute]) -> Result<bool, syn::Error> {
+  let mut hidden = false;
+  for attr in attrs {
+    if !is_tool_attr_path(attr.path()) {
+      continue;
+    }
+    attr.parse_nested_meta(|meta| {
+      if meta.path.is_ident("hidden") {
+        hidden = true;
+        Ok(())
+      } else {
+        Err(meta.error("expected `hidden`"))
+      }
+    })?;
+  }
+  Ok(hidden)
 }
 
 struct InspectImplResult {

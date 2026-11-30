@@ -1,0 +1,5 @@
+error: expected `hidden`
+ --> tests/ui/tool_attr_unknown_flag.rs:7:10
+  |
+7 |   #[tool(foo)]
+  |          ^^^

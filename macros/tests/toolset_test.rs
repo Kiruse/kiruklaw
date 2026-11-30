@@ -419,6 +419,66 @@ async fn strip_prefix_attribute() {
 }
 
 #[tokio::test]
+async fn hidden_tool_inherent_impl() {
+  #[derive(Clone, Default)]
+  struct HiddenTools;
+  #[toolset]
+  impl HiddenTools {
+    /// Adds two numbers.
+    async fn add(&self, a: i64, b: i64) -> Result<String, anyhow::Error> {
+      Ok(format!("{}", a + b))
+    }
+
+    /// A secret tool.
+    /// @code The secret code
+    #[tool(hidden)]
+    async fn secret(&self, code: u32) -> Result<String, anyhow::Error> {
+      Ok(format!("secret {}", code))
+    }
+  }
+  let t = HiddenTools;
+  assert_eq!(t.name(), "hidden_tools");
+  let descs = t.tools();
+  assert_eq!(descs.len(), 1);
+  assert_eq!(descs[0].name, "hidden_tools--add");
+  assert_eq!(
+    t.handle((), "add", r#"{"a": 1, "b": 2}"#.to_string()).await,
+    "3"
+  );
+  assert_eq!(
+    t.handle((), "secret", r#"{"code": 7}"#.to_string()).await,
+    "secret 7"
+  );
+}
+
+#[tokio::test]
+async fn hidden_tool_trait_impl() {
+  #[derive(Clone, Default)]
+  struct HiddenMutTools;
+  #[toolset]
+  impl AgentToolsetMut for HiddenMutTools {
+    /// Shows a value.
+    async fn show(&self, v: String) -> Result<String, anyhow::Error> {
+      Ok(v)
+    }
+
+    #[tool(hidden)]
+    async fn reset(&mut self) -> Result<String, anyhow::Error> {
+      Ok("reset".to_string())
+    }
+  }
+  let mut t = HiddenMutTools;
+  let descs = t.tools();
+  assert_eq!(descs.len(), 1);
+  assert_eq!(descs[0].name, "hidden_mut_tools--show");
+  assert_eq!(
+    t.handle((), "show", r#"{"v": "hello"}"#.to_string()).await,
+    "hello"
+  );
+  assert_eq!(t.handle((), "reset", r#"{}"#.to_string()).await, "reset");
+}
+
+#[tokio::test]
 async fn strip_prefix_and_suffix_with_casing() {
   #[derive(Clone, Default)]
   struct ToolsMemoryModule;
