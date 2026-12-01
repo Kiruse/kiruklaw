@@ -150,6 +150,10 @@ impl AgentToolArg {
 pub enum AgentToolArgType {
   Primitive(AgentToolArgPrimitive),
   Enum(AgentToolArgEnum),
+  /// An array of items, each described by the inner type.
+  Array(Box<AgentToolArgType>),
+  /// The inner type, or null (e.g. `Option<T>`).
+  Nullable(Box<AgentToolArgType>),
 }
 
 impl AgentToolArgType {
@@ -161,6 +165,26 @@ impl AgentToolArgType {
       Self::Enum(ty) => {
         value.insert("type".to_string(), json!(ty.type_string()));
         value.insert("enum".to_string(), ty.to_schema());
+      }
+      Self::Array(items) => {
+        value.insert("type".to_string(), json!("array"));
+        let mut items_val = Map::new();
+        items.apply(&mut items_val);
+        value.insert("items".to_string(), Value::Object(items_val));
+      }
+      Self::Nullable(inner) => {
+        let mut inner_val = Map::new();
+        inner.apply(&mut inner_val);
+        let ty = inner_val.remove("type").expect("apply always sets a type");
+        let ty = match ty {
+          Value::Array(mut union) => {
+            union.insert(0, json!("null"));
+            Value::Array(union)
+          }
+          single => json!(["null", single]),
+        };
+        value.insert("type".to_string(), ty);
+        value.extend(inner_val);
       }
     }
   }
@@ -316,6 +340,31 @@ mod tests {
     assert_eq!(prop(AgentToolArgPrimitive::NUMBER.into())["type"], "number");
     assert_eq!(prop(AgentToolArgPrimitive::BOOL.into())["type"], "boolean");
     assert_eq!(prop(AgentToolArgPrimitive::STRING.nullable().into())["type"], json!(["null", "string"]));
+  }
+
+  #[test]
+  fn array_and_nullable_schemas() {
+    let strings = prop(AgentToolArgType::Array(Box::new(AgentToolArgPrimitive::STRING.into())));
+    assert_eq!(strings["type"], "array");
+    assert_eq!(strings["items"]["type"], "string");
+
+    let nullable_array = prop(AgentToolArgType::Nullable(Box::new(
+      AgentToolArgType::Array(Box::new(AgentToolArgPrimitive::INT.into())),
+    )));
+    assert_eq!(nullable_array["type"], json!(["null", "array"]));
+    assert_eq!(nullable_array["items"]["type"], "integer");
+
+    let nullable_items = prop(AgentToolArgType::Array(Box::new(
+      AgentToolArgType::Nullable(Box::new(AgentToolArgPrimitive::BOOL.into())),
+    )));
+    assert_eq!(nullable_items["type"], "array");
+    assert_eq!(nullable_items["items"]["type"], json!(["null", "boolean"]));
+
+    let nullable_enum = prop(AgentToolArgType::Nullable(Box::new(
+      AgentToolArgEnum::string(vec!["a".to_string()]).into(),
+    )));
+    assert_eq!(nullable_enum["type"], json!(["null", "string"]));
+    assert_eq!(nullable_enum["enum"], json!(["a"]));
   }
 
   /// Regression: serde_json >= 1.0.151 changed `Map`'s `IndexMut` to panic

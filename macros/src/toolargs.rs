@@ -140,19 +140,44 @@ fn get_arg_type(ty: &Type) -> Result<(proc_macro2::TokenStream, bool), String> {
     .segments
     .last()
     .ok_or("Unexpected empty path type".to_string())?;
+  let seg_ident = seg.ident.to_string();
 
-  if seg.ident.to_string() == "Option" {
-    if let PathArguments::AngleBracketed(ab) = &seg.arguments {
-      if let Some(GenericArgument::Type(inner)) = ab.args.first() {
-        let kind = PrimitiveKind::parse(inner)?;
-        return Ok((quote! { #kind.nullable().into() }, false));
-      }
-    }
-    return Err(format!("Invalid argument type {ty:?}"));
+  if seg_ident == "Option" {
+    let (inner_tokens, _) = get_arg_type(inner_type(seg, ty)?)?;
+    return Ok((
+      quote! {
+        ::kiruklaw_agent_loop::tools::AgentToolArgType::Nullable(
+          ::std::boxed::Box::new(#inner_tokens),
+        )
+      },
+      false,
+    ));
+  }
+
+  if seg_ident == "Vec" {
+    let (inner_tokens, _) = get_arg_type(inner_type(seg, ty)?)?;
+    return Ok((
+      quote! {
+        ::kiruklaw_agent_loop::tools::AgentToolArgType::Array(
+          ::std::boxed::Box::new(#inner_tokens),
+        )
+      },
+      true,
+    ));
   }
 
   let kind = PrimitiveKind::parse(ty)?;
   Ok((quote! { #kind.into() }, true))
+}
+
+fn inner_type<'a>(seg: &'a syn::PathSegment, ctx: &Type) -> Result<&'a Type, String> {
+  match &seg.arguments {
+    PathArguments::AngleBracketed(ab) => match ab.args.first() {
+      Some(GenericArgument::Type(inner)) => Ok(inner),
+      _ => Err(format!("Invalid argument type {ctx:?}")),
+    },
+    _ => Err(format!("Invalid argument type {ctx:?}")),
+  }
 }
 
 pub(crate) fn derive_agent_tool_args(input: TokenStream) -> TokenStream {

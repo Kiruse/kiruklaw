@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 use kiruklaw_agent_loop::tools::{AgentToolset, AgentToolsetMut};
 use kiruklaw_macros::toolset;
+use serde_json::json;
 
 #[derive(Debug, Clone, Default)]
 struct MathTools {
@@ -630,4 +631,107 @@ async fn strip_prefix_and_suffix_with_casing() {
   assert_eq!(ToolsMemoryModule::ID, "memory");
   assert_eq!(t.tools()[0].name, "memory--recall");
   assert_eq!(t.handle((), "recall", r#"{}"#.to_string()).await, "recalled");
+}
+
+#[tokio::test]
+async fn vec_args() {
+  #[derive(Clone, Default)]
+  struct ListTools;
+  #[toolset]
+  impl ListTools {
+    /// Sums values, optionally weighted.
+    /// @values The values to sum
+    /// @weights Optional weights
+    async fn weighted_sum(
+      &self,
+      values: Vec<i64>,
+      weights: Option<Vec<f64>>,
+    ) -> Result<String, anyhow::Error> {
+      let base: i64 = values.iter().sum();
+      let total = match weights {
+        Some(ws) => ws.iter().sum::<f64>() * base as f64,
+        None => base as f64,
+      };
+      Ok(format!("{total}"))
+    }
+  }
+  let t = ListTools;
+  assert_eq!(t.name(), "list_tools");
+  let desc = t.tools().into_iter().next().unwrap();
+  assert_eq!(desc.name, "list_tools--weighted_sum");
+  assert_eq!(desc.args.len(), 2);
+  assert_eq!(desc.args[0].name, "values");
+  assert!(desc.args[0].required);
+  assert_eq!(desc.args[1].name, "weights");
+  assert!(!desc.args[1].required);
+
+  let schema = desc.to_schema();
+  let props = &schema["function"]["parameters"]["properties"];
+  assert_eq!(props["values"]["type"], "array");
+  assert_eq!(props["values"]["items"]["type"], "integer");
+  assert_eq!(props["weights"]["type"], json!(["null", "array"]));
+  assert_eq!(props["weights"]["items"]["type"], "number");
+  assert_eq!(schema["function"]["parameters"]["required"], json!(["values"]));
+
+  assert_eq!(
+    t.handle((), "weighted_sum", r#"{"values": [1, 2, 3]}"#.to_string()).await,
+    "6"
+  );
+  assert_eq!(
+    t
+      .handle(
+        (),
+        "weighted_sum",
+        r#"{"values": [1, 2], "weights": [2.0, 0.5]}"#.to_string()
+      )
+      .await,
+    "7.5"
+  );
+  assert_eq!(
+    t
+      .handle(
+        (),
+        "weighted_sum",
+        r#"{"values": [1], "weights": null}"#.to_string()
+      )
+      .await,
+    "1"
+  );
+}
+
+#[tokio::test]
+async fn vec_of_optional_args() {
+  #[derive(Clone, Default)]
+  struct JoinTools;
+  #[toolset]
+  impl JoinTools {
+    /// Joins strings, skipping nulls.
+    /// @parts The parts to join
+    async fn join_skipping_nulls(
+      &self,
+      parts: Vec<Option<String>>,
+    ) -> Result<String, anyhow::Error> {
+      Ok(parts
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("-"))
+    }
+  }
+  let t = JoinTools;
+  let desc = t.tools().into_iter().next().unwrap();
+  let schema = desc.to_schema();
+  let props = &schema["function"]["parameters"]["properties"];
+  assert_eq!(props["parts"]["type"], "array");
+  assert_eq!(props["parts"]["items"]["type"], json!(["null", "string"]));
+  assert_eq!(
+    t
+      .handle(
+        (),
+        "join_skipping_nulls",
+        r#"{"parts": ["a", null, "b"]}"#.to_string()
+      )
+      .await,
+    "a-b"
+  );
 }

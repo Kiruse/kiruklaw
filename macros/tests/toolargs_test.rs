@@ -130,3 +130,62 @@ fn casing_defaults_to_snake() {
   let vec = DefaultSnake::tool_args();
   assert_eq!(vec[0].name, "my_field");
 }
+
+fn schema_of(arg: &kiruklaw_agent_loop::tools::AgentToolArg) -> serde_json::Value {
+  use kiruklaw_agent_loop::tools::AgentToolArgType;
+  let mut map = serde_json::Map::new();
+  arg.ty.apply(&mut map);
+  serde_json::Value::Object(map)
+}
+
+#[derive(AgentToolArgs)]
+#[allow(unused)]
+struct VecArgs {
+  tags: Vec<String>,
+  scores: Vec<f64>,
+  ids: Vec<u64>,
+}
+
+#[test]
+fn vec_fields() {
+  let vec = VecArgs::tool_args();
+  assert_eq!(vec.len(), 3);
+  for arg in &vec {
+    assert!(arg.required);
+  }
+  assert_eq!(
+    schema_of(&vec[0]),
+    serde_json::json!({"type": "array", "items": {"type": "string"}})
+  );
+  assert_eq!(
+    schema_of(&vec[1]),
+    serde_json::json!({"type": "array", "items": {"type": "number"}})
+  );
+  assert_eq!(
+    schema_of(&vec[2]),
+    serde_json::json!({"type": "array", "items": {"type": "integer"}})
+  );
+}
+
+#[derive(AgentToolArgs)]
+#[allow(unused)]
+struct OptionalVecArgs {
+  tags: Option<Vec<String>>,
+  flags: Vec<Option<bool>>,
+}
+
+#[test]
+fn nested_vec_fields() {
+  let vec = OptionalVecArgs::tool_args();
+  assert_eq!(vec.len(), 2);
+  assert!(!vec[0].required);
+  assert_eq!(
+    schema_of(&vec[0]),
+    serde_json::json!({"type": ["null", "array"], "items": {"type": "string"}})
+  );
+  assert!(vec[1].required);
+  assert_eq!(
+    schema_of(&vec[1]),
+    serde_json::json!({"type": "array", "items": {"type": ["null", "boolean"]}})
+  );
+}
