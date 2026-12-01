@@ -1,4 +1,4 @@
-error: expected `hidden`
+error: expected `hidden` or `alias = "..."`
  --> tests/ui/tool_attr_unknown_flag.rs:7:10
   |
 7 |   #[tool(foo)]

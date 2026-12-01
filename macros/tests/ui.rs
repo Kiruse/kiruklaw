@@ -6,4 +6,5 @@ fn ui() {
   t.compile_fail("tests/ui/unsupported_type.rs");
   t.compile_fail("tests/ui/strip_mismatch.rs");
   t.compile_fail("tests/ui/tool_attr_unknown_flag.rs");
+  t.compile_fail("tests/ui/tool_arg_hidden.rs");
 }

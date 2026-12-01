@@ -1,0 +1,5 @@
+error: `hidden` is not valid on tool arguments
+ --> tests/ui/tool_arg_hidden.rs:7:23
+  |
+7 |   async fn bad(&self, #[tool(hidden)] x: u32) -> Result<String, anyhow::Error> {
+  |                       ^^^^^^^^^^^^^^^^^^^^^^

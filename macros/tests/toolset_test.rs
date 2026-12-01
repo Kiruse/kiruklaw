@@ -479,6 +479,142 @@ async fn hidden_tool_trait_impl() {
 }
 
 #[tokio::test]
+async fn tool_alias_method() {
+  #[derive(Clone, Default)]
+  struct AliasTools;
+  #[toolset]
+  impl AliasTools {
+    /// Adds two numbers.
+    #[tool(alias = "sum", alias = "total")]
+    async fn add(&self, a: i64, b: i64) -> Result<String, anyhow::Error> {
+      Ok(format!("{}", a + b))
+    }
+  }
+  let t = AliasTools;
+  // only the actual name is exposed to the model
+  let descs = t.tools();
+  assert_eq!(descs.len(), 1);
+  assert_eq!(descs[0].name, "alias_tools--add");
+  // aliases from old recorded tool calls remap to the current method
+  assert_eq!(
+    t.handle((), "add", r#"{"a": 1, "b": 2}"#.to_string()).await,
+    "3"
+  );
+  assert_eq!(
+    t.handle((), "sum", r#"{"a": 1, "b": 2}"#.to_string()).await,
+    "3"
+  );
+  assert_eq!(
+    t.handle((), "total", r#"{"a": 1, "b": 2}"#.to_string()).await,
+    "3"
+  );
+  assert_eq!(
+    t.handle((), "unknown", r#"{}"#.to_string()).await,
+    "Error: unknown tool unknown"
+  );
+}
+
+#[tokio::test]
+async fn tool_alias_args() {
+  #[derive(Clone, Default)]
+  struct ArgAliasTools;
+  #[toolset]
+  impl ArgAliasTools {
+    /// Greets someone.
+    /// @name Who to greet
+    async fn greet(&self, #[tool(alias = "person")] name: String) -> Result<String, anyhow::Error> {
+      Ok(format!("hi {}", name))
+    }
+  }
+  let t = ArgAliasTools;
+  // only the actual arg name is exposed to the model
+  let desc = &t.tools()[0];
+  assert_eq!(desc.name, "arg_alias_tools--greet");
+  assert_eq!(desc.args.len(), 1);
+  assert_eq!(desc.args[0].name, "name");
+  // current name still works
+  assert_eq!(
+    t.handle((), "greet", r#"{"name": "a"}"#.to_string()).await,
+    "hi a"
+  );
+  // old recorded arg key remaps to the current one
+  assert_eq!(
+    t.handle((), "greet", r#"{"person": "b"}"#.to_string()).await,
+    "hi b"
+  );
+  // current name wins when both are present
+  assert_eq!(
+    t.handle((), "greet", r#"{"person": "old", "name": "new"}"#.to_string())
+      .await,
+    "hi new"
+  );
+}
+
+#[tokio::test]
+async fn tool_alias_multiple_and_hidden_combined() {
+  #[derive(Clone, Default)]
+  struct MultiAliasTools;
+  #[toolset]
+  impl MultiAliasTools {
+    /// Doubles a value.
+    /// @value The value
+    #[tool(hidden, alias = "double_v1", alias = "double_v2")]
+    async fn double(&self, #[tool(alias = "n")] value: i64) -> Result<String, anyhow::Error> {
+      Ok(format!("{}", value * 2))
+    }
+  }
+  let t = MultiAliasTools;
+  // hidden: not exposed at all
+  assert!(t.tools().is_empty());
+  // but still callable under its aliases
+  assert_eq!(
+    t.handle((), "double_v1", r#"{"n": 3}"#.to_string()).await,
+    "6"
+  );
+  assert_eq!(
+    t.handle((), "double_v2", r#"{"n": 4}"#.to_string()).await,
+    "8"
+  );
+  assert_eq!(
+    t.handle((), "double", r#"{"value": 5}"#.to_string()).await,
+    "10"
+  );
+}
+
+#[tokio::test]
+async fn tool_alias_args_camel_casing() {
+  #[derive(Clone, Default)]
+  struct CamelAliasTools;
+  #[toolset(casing = "camel")]
+  impl CamelAliasTools {
+    /// Scales a value.
+    /// @scale_factor How much to scale
+    async fn scale(
+      &self,
+      #[tool(alias = "factor")] scale_factor: i64,
+      base: i64,
+    ) -> Result<String, anyhow::Error> {
+      Ok(format!("{}", base * scale_factor))
+    }
+  }
+  let t = CamelAliasTools;
+  let desc = &t.tools()[0];
+  assert_eq!(desc.args[0].name, "scaleFactor");
+  // current camelCase key
+  assert_eq!(
+    t.handle((), "scale", r#"{"scaleFactor": 2, "base": 3}"#.to_string())
+      .await,
+    "6"
+  );
+  // old key remaps to the camelCase name
+  assert_eq!(
+    t.handle((), "scale", r#"{"factor": 4, "base": 5}"#.to_string())
+      .await,
+    "20"
+  );
+}
+
+#[tokio::test]
 async fn strip_prefix_and_suffix_with_casing() {
   #[derive(Clone, Default)]
   struct ToolsMemoryModule;

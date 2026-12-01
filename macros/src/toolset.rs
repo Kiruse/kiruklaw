@@ -118,8 +118,8 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
   for impl_item in &impl_block.items {
     let ImplItem::Fn(method) = impl_item else { continue };
 
-    let hidden = match parse_tool_attr(&method.attrs) {
-      Ok(h) => h,
+    let tool_attr = match parse_tool_attr(&method.attrs) {
+      Ok(a) => a,
       Err(e) => return e.to_compile_error().into(),
     };
 
@@ -173,6 +173,7 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let mut args_fields = Vec::new();
     let mut call_args = Vec::new();
+    let mut arg_aliases = Vec::new();
 
     let mut args_offset = 0usize;
     if self_receiver.is_some() { args_offset += 1 };
@@ -192,6 +193,22 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
       let name_str = name.to_string();
       let ty = &pt.ty;
 
+      let arg_attr = match parse_tool_attr(&pt.attrs) {
+        Ok(a) => a,
+        Err(e) => return e.to_compile_error().into(),
+      };
+      if arg_attr.hidden {
+        return syn::Error::new_spanned(
+          pt,
+          "`hidden` is not valid on tool arguments",
+        )
+        .to_compile_error()
+        .into();
+      }
+      for alias in arg_attr.aliases {
+        arg_aliases.push((alias, casing.recase(&name_str)));
+      }
+
       let doc = arg_descs.get(&name_str).cloned().unwrap_or_default();
       let field_attr = match doc.is_empty() {
         true  => quote! { #name: #ty },
@@ -201,7 +218,7 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
       call_args.push(quote! { args.#name });
     }
 
-    if !hidden {
+    if !tool_attr.hidden {
       descriptors.push(quote! {
         ::kiruklaw_agent_loop::tools::AgentToolDescriptor::new(
           #tool_name,
@@ -231,13 +248,43 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
       (false, false) => quote! { Self::#method_name(#(#call_args),*).await },
     };
 
+    let mut patterns = vec![quote! { #recased_method }];
+    patterns.extend(tool_attr.aliases.iter().map(|alias| quote! { #alias }));
+
+    let arg_remaps = arg_aliases.iter().map(|(alias, name)| {
+      quote! {
+        if let Some(v) = obj.remove(#alias) {
+          obj.entry(#name).or_insert(v);
+        }
+      }
+    });
+    let parse_args = if arg_aliases.is_empty() {
+      quote! {
+        let args: #args_ident = match ::serde_json::from_str(&args) {
+          Ok(v) => v,
+          Err(e) => return format!("Error: {}", e),
+        };
+      }
+    } else {
+      quote! {
+        let mut value: ::serde_json::Value = match ::serde_json::from_str(&args) {
+          Ok(v) => v,
+          Err(e) => return format!("Error: {}", e),
+        };
+        if let ::serde_json::Value::Object(ref mut obj) = value {
+          #(#arg_remaps)*
+        }
+        let args: #args_ident = match ::serde_json::from_value(value) {
+          Ok(v) => v,
+          Err(e) => return format!("Error: {}", e),
+        };
+      }
+    };
+
     handle_arms.push(quote! {
-      #recased_method => {
+      #(#patterns)|* => {
         ::std::boxed::Box::pin(async move {
-          let args: #args_ident = match ::serde_json::from_str(&args) {
-            Ok(v) => v,
-            Err(e) => return format!("Error: {}", e),
-          };
+          #parse_args
           match #call_expr {
             Ok(result) => result,
             Err(err) => format!("Error: {}", err),
@@ -250,6 +297,11 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
   for impl_item in &mut impl_block.items {
     if let ImplItem::Fn(method) = impl_item {
       method.attrs.retain(|attr| !is_tool_attr_path(attr.path()));
+      for input in &mut method.sig.inputs {
+        if let FnArg::Typed(pt) = input {
+          pt.attrs.retain(|attr| !is_tool_attr_path(attr.path()));
+        }
+      }
     }
   }
 
@@ -438,22 +490,38 @@ fn is_tool_attr_path(path: &Path) -> bool {
   path.is_ident("tool") || path.segments.last().is_some_and(|seg| seg.ident == "tool")
 }
 
-fn parse_tool_attr(attrs: &[Attribute]) -> Result<bool, syn::Error> {
-  let mut hidden = false;
+struct ToolAttr {
+  hidden: bool,
+  aliases: Vec<String>,
+}
+
+fn parse_tool_attr(attrs: &[Attribute]) -> Result<ToolAttr, syn::Error> {
+  let mut parsed = ToolAttr {
+    hidden: false,
+    aliases: Vec::new(),
+  };
   for attr in attrs {
     if !is_tool_attr_path(attr.path()) {
       continue;
     }
     attr.parse_nested_meta(|meta| {
       if meta.path.is_ident("hidden") {
-        hidden = true;
+        if meta.input.peek(syn::Token![=]) {
+          return Err(meta.error("`hidden` does not take a value"));
+        }
+        parsed.hidden = true;
+        Ok(())
+      } else if meta.path.is_ident("alias") {
+        let value = meta.value()?;
+        let lit: LitStr = value.parse()?;
+        parsed.aliases.push(lit.value());
         Ok(())
       } else {
-        Err(meta.error("expected `hidden`"))
+        Err(meta.error("expected `hidden` or `alias = \"...\"`"))
       }
     })?;
   }
-  Ok(hidden)
+  Ok(parsed)
 }
 
 struct InspectImplResult {
