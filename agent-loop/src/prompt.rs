@@ -32,10 +32,11 @@ use crate::{
 pub struct AgentLoop<C: Clone = ()> {
   pub max_steps: u8,
   pub persona: Option<String>,
-  /// Hide tool calls & their results from earlier rounds in the prompt,
-  /// so each request only carries the current round's tool traffic.
-  /// The full history is still kept in the [Conversation].
-  pub hide_tool_history: bool,
+  /// If set, max number of turns that will retain tool use history so the
+  /// agent sees what they've just done. One turn includes all assistant
+  /// messages in between two user prompts (counting the yet missing next
+  /// user prompt as the very first).
+  pub retain_tool_history: Option<usize>,
   /// Reasoning request configuration, forwarded to the LLM endpoint as the
   /// unified (OpenRouter-style) `reasoning` parameter. `None` disables it.
   pub reasoning: Option<OpenAiReasoningConfig>,
@@ -56,9 +57,9 @@ impl<C: Clone> AgentLoop<C> {
     }
   }
 
-  pub fn with_hide_tool_history(self, hide_tool_history: bool) -> Self {
+  pub fn with_retain_tool_history(self, retain_tool_history: Option<usize>) -> Self {
     Self {
-      hide_tool_history,
+      retain_tool_history,
       ..self
     }
   }
@@ -88,21 +89,7 @@ impl<C: Clone> AgentLoop<C> {
     conversation: &mut Conversation,
     sender: Sender<AgentMessageChunk>,
   ) -> Result<AgentLoopResponse, Error> {
-    let msgs = conversation.as_openai_msgs();
-    let mut msgs = if self.hide_tool_history {
-      msgs
-        .into_iter()
-        .filter(|msg| !matches!(msg.role, OpenAiRole::Tool))
-        .map(|mut msg| {
-          if matches!(msg.role, OpenAiRole::Assistant) {
-            msg.tool_calls = None;
-          }
-          msg
-        })
-        .collect::<Vec<_>>()
-    } else {
-      msgs
-    };
+    let mut msgs = self.strip_tool_history(conversation.as_openai_msgs());
 
     let descriptors: Vec<AgentToolDescriptor> =
       self.tools.values().flat_map(|ts| ts.tools()).collect();
@@ -171,6 +158,32 @@ impl<C: Clone> AgentLoop<C> {
       last_step: last_step_usage,
     })
   }
+
+  pub fn strip_tool_history(&self, msgs: Vec<OpenAiMessage>) -> Vec<OpenAiMessage> {
+    let Some(retain) = self.retain_tool_history else { return msgs };
+
+    // Turns start at each user prompt (a leading assistant block whose
+    // opening user prompt is still missing counts as its own turn).
+    let retain_msgs: usize = msgs
+      .chunk_by(|_, msg2| !matches!(msg2.role, OpenAiRole::User))
+      .rev()
+      .take(retain)
+      .map(|chunk| chunk.len())
+      .sum();
+    let strip_until = msgs.len() - retain_msgs;
+
+    msgs
+      .into_iter()
+      .enumerate()
+      .filter(|(i, msg)| *i >= strip_until || !matches!(msg.role, OpenAiRole::Tool))
+      .map(|(i, mut msg)| {
+        if i < strip_until {
+          msg.tool_calls = None;
+        }
+        msg
+      })
+      .collect()
+  }
 }
 
 impl<C: Clone> Default for AgentLoop<C> {
@@ -178,7 +191,7 @@ impl<C: Clone> Default for AgentLoop<C> {
     Self {
       max_steps: 20,
       persona: None,
-      hide_tool_history: false,
+      retain_tool_history: None,
       reasoning: None,
       tools: Default::default(),
       subagents: Default::default(),
@@ -522,6 +535,7 @@ async fn fetch_stream(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::{OpenAiToolCall, OpenAiToolCallFunction};
   use bytes::Bytes;
 
   #[cfg(target_arch = "wasm32")]
@@ -765,6 +779,94 @@ mod tests {
       assert_eq!(event_labels(&events), ["content:hey", "done:stop"]);
     }
   );
+  cross_test!(
+    /// `strip_tool_history` keeps the tool traffic of the most recent
+    /// `retain_tool_history` turns and strips it from every older turn:
+    /// tool results are dropped and assistant `tool_calls` cleared, while
+    /// all other messages keep their order and text. `None` is a no-op,
+    /// `Some(0)` strips everything, and a retain count larger than the
+    /// number of turns keeps everything.
+    strip_tool_history_retains_recent_turns {
+      fn user(text: &str) -> OpenAiMessage {
+        OpenAiMessage { role: OpenAiRole::User, content: text.to_string(), ..Default::default() }
+      }
+      fn assistant_with_tools(text: &str) -> OpenAiMessage {
+        OpenAiMessage {
+          role: OpenAiRole::Assistant,
+          content: text.to_string(),
+          tool_calls: Some(vec![OpenAiToolCall {
+            id: "t0".to_string(),
+            ty: "function".to_string(),
+            function: OpenAiToolCallFunction {
+              name: "probe--record".to_string(),
+              arguments: "{}".to_string(),
+            },
+          }]),
+          ..Default::default()
+        }
+      }
+      fn tool_result() -> OpenAiMessage {
+        OpenAiMessage {
+          role: OpenAiRole::Tool,
+          content: "result".to_string(),
+          tool_call_id: Some("t0".to_string()),
+          ..Default::default()
+        }
+      }
+      fn assistant(text: &str) -> OpenAiMessage {
+        OpenAiMessage { role: OpenAiRole::Assistant, content: text.to_string(), ..Default::default() }
+      }
+
+      // [U | A(tc), T, A] | [U | A(tc), T, A] — two complete turns.
+      let msgs = vec![
+        user("q0"), assistant_with_tools("a0"), tool_result(), assistant("done0"),
+        user("q1"), assistant_with_tools("a1"), tool_result(), assistant("done1"),
+      ];
+      fn roles(out: &[OpenAiMessage]) -> Vec<(&'static str, &str)> {
+        out.iter().map(|m| match m.role {
+          OpenAiRole::User => ("user", m.content.as_str()),
+          OpenAiRole::Assistant => (
+            if m.tool_calls.is_some() { "asst+tc" } else { "asst" },
+            m.content.as_str(),
+          ),
+          OpenAiRole::Tool => ("tool", m.content.as_str()),
+          OpenAiRole::System => ("system", m.content.as_str()),
+        }).collect()
+      }
+      fn strip(retain: Option<usize>, msgs: Vec<OpenAiMessage>) -> Vec<OpenAiMessage> {
+        AgentLoop::<()>::default().with_retain_tool_history(retain).strip_tool_history(msgs)
+      }
+
+      // None: identity.
+      assert_eq!(roles(&strip(None, msgs.clone())), roles(&msgs));
+
+      // Some(0): every turn stripped — no tool results, no tool calls.
+      assert_eq!(roles(&strip(Some(0), msgs.clone())), [
+        ("user", "q0"), ("asst", "a0"), ("asst", "done0"),
+        ("user", "q1"), ("asst", "a1"), ("asst", "done1"),
+      ]);
+
+      // Some(1): only the last turn keeps its tool traffic.
+      assert_eq!(roles(&strip(Some(1), msgs.clone())), [
+        ("user", "q0"), ("asst", "a0"), ("asst", "done0"),
+        ("user", "q1"), ("asst+tc", "a1"), ("tool", "result"), ("asst", "done1"),
+      ]);
+
+      // Some(2) (and anything larger): nothing to strip.
+      assert_eq!(roles(&strip(Some(2), msgs.clone())), roles(&msgs));
+
+      // A turn is delimited by user prompts: a leading assistant block
+      // (its opening user prompt is still missing) counts as its own turn.
+      let leading = vec![
+        assistant_with_tools("a0"), tool_result(), assistant("done0"),
+        user("q1"), assistant_with_tools("a1"), tool_result(), assistant("done1"),
+      ];
+      assert_eq!(roles(&strip(Some(1), leading)), [
+        ("asst", "a0"), ("asst", "done0"),
+        ("user", "q1"), ("asst+tc", "a1"), ("tool", "result"), ("asst", "done1"),
+      ]);
+    }
+  );
 }
 
 /// Networking-backed tests: a throwaway TCP server stands in for the
@@ -988,11 +1090,11 @@ mod network_tests {
     assert_eq!(conversation.messages.len(), 4);
   }
 
-  /// With `hide_tool_history`, tool calls & results from before the loop
-  /// run are stripped from the prompt (assistant history keeps its text),
-  /// while all rounds of the current run remain visible.
+  /// With `retain_tool_history`, only the most recent turns keep their
+  /// tool calls & results in the prompt; earlier turns keep their text but
+  /// lose all tool traffic. The [Conversation] itself is never modified.
   #[tokio::test]
-  async fn hide_tool_history_strips_pre_run_tool_traffic() {
+  async fn retain_tool_history_strips_older_turns_only() {
     let tool_call_body = |id: &str, value: &str| {
       let args = serde_json::json!({ "value": value }).to_string();
       let chunk = serde_json::json!({
@@ -1044,10 +1146,11 @@ mod network_tests {
     };
     let mut agent_loop = AgentLoop::default()
       .with_toolsets([Toolset::Immutable(Box::new(probe))].into_iter())
-      .with_hide_tool_history(true);
+      .with_retain_tool_history(Some(1));
 
-    // Seed the conversation with a previous round of tool traffic that
-    // must never reach the prompt.
+    // Seed the conversation with one completed turn of tool traffic. Turn
+    // boundaries sit on user prompts, so turn 0 spans the first four
+    // messages and the run below starts turn 1.
     let mut conversation = Conversation::default();
     conversation.push(ConversationMessage::user("earlier question".to_string()));
     conversation.push(ConversationMessage::assistant(
@@ -1077,57 +1180,41 @@ mod network_tests {
       .unwrap();
     drainer.abort();
 
-    // All tool calls still execute despite the hidden history.
+    // All tool calls still execute despite the stripped history.
     assert_eq!(
       recorded.lock().unwrap().as_slice(),
       ["one".to_string(), "two".to_string()],
     );
-    // The conversation keeps the full history, including the seeded round.
+    // The conversation keeps the full history, including the seeded turn.
     // user → asst(t0) → tool(t0) → asst → user → asst(t1) → tool(t1)
     //   → asst(t2) → tool(t2) → assistant(final)
     assert_eq!(conversation.messages.len(), 10);
 
     let requests = recorded_requests.lock().unwrap();
-    let request = |idx: usize| -> String {
-      serde_json::from_str::<serde_json::Value>(&requests[idx])
-        .unwrap()
-        .to_string()
-    };
+    assert_eq!(requests.len(), 3);
 
-    // Pre-run tool traffic is stripped from every request.
-    for (idx, raw) in requests.iter().enumerate() {
-      let req = serde_json::from_str::<serde_json::Value>(raw)
-        .unwrap()
-        .to_string();
-      assert!(
-        !req.contains("t0"),
-        "request {idx} leaked pre-run tool call"
-      );
-      assert!(
-        !req.contains("before-run result"),
-        "request {idx} leaked pre-run tool result",
-      );
-    }
+    // Turn 0: the seeded turn's tool traffic is gone, its text survives,
+    // and the run's opening prompt is still there.
+    let req0 = requests[0].clone();
+    assert!(!req0.contains("t0"), "req0 leaked seeded tool call: {req0}");
+    assert!(
+      !req0.contains("before-run result"),
+      "req0 leaked seeded tool result: {req0}",
+    );
+    assert!(req0.contains("earlier question"), "{req0}");
+    assert!(req0.contains("I used a tool"), "{req0}");
+    assert!(req0.contains("all done earlier"), "{req0}");
+    assert!(req0.contains("record things"), "{req0}");
 
-    // Round 0: the seeded assistant text history survives the strip.
-    let req0 = request(0);
-    assert!(req0.contains("earlier question"));
-    assert!(req0.contains("I used a tool"));
-    assert!(req0.contains("all done earlier"));
-    assert!(req0.contains("record things"));
+    // Turn 1: the run's first tool call & its result appear.
+    let req1 = requests[1].clone();
+    assert!(req1.contains("t1"), "{req1}");
+    assert!(!req1.contains("t2"), "{req1}");
 
-    // Round 1: the run's first tool call & its result appear.
-    let req1 = request(1);
-    assert!(req1.contains("t1"));
-    assert!(req1.contains("one"));
-    assert!(!req1.contains("t2"));
-
-    // Round 2: rounds within the run accumulate.
-    let req2 = request(2);
-    assert!(req2.contains("t1"));
-    assert!(req2.contains("one"));
-    assert!(req2.contains("t2"));
-    assert!(req2.contains("two"));
+    // Turn 2: rounds within the run accumulate.
+    let req2 = requests[2].clone();
+    assert!(req2.contains("t1"), "{req2}");
+    assert!(req2.contains("t2"), "{req2}");
   }
 
   /// A 401 response triggers one `OpenAiCompatible::refresh_auth` and the
