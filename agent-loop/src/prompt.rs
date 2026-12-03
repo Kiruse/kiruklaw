@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#[cfg(not(target_arch = "wasm32"))]
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::iter::Iterator;
@@ -43,6 +44,8 @@ pub struct AgentLoop<C: Clone = ()> {
   pub tools: HashMap<String, Toolset<C>>,
   /// Subagents that this agent may invoke. PLACEHOLDER.
   pub subagents: HashMap<String, AgentLoop<C>>,
+  /// Optional header name for loop run sessions for APIs that support it.
+  pub session_header: Option<String>,
 }
 
 impl<C: Clone> AgentLoop<C> {
@@ -82,6 +85,13 @@ impl<C: Clone> AgentLoop<C> {
     }
   }
 
+  pub fn with_session_header(self, header: impl Into<String>) -> Self {
+    Self {
+      session_header: Some(header.into()),
+      ..self
+    }
+  }
+
   pub async fn run(
     &mut self,
     model: &impl OpenAiCompatible,
@@ -90,6 +100,15 @@ impl<C: Clone> AgentLoop<C> {
     sender: Sender<AgentMessageChunk>,
   ) -> Result<AgentLoopResponse, Error> {
     let mut msgs = self.strip_tool_history(conversation.as_openai_msgs());
+    let headers = if let Some(session_header) = &self.session_header {
+      vec![(session_header.clone(), generate_run_id())]
+    } else {
+      vec![]
+    };
+    let headers = headers
+      .iter()
+      .map(|(name, value)| (name.as_str(), value.as_str()))
+      .collect::<Vec<_>>();
 
     let descriptors: Vec<AgentToolDescriptor> =
       self.tools.values().flat_map(|ts| ts.tools()).collect();
@@ -103,6 +122,7 @@ impl<C: Clone> AgentLoop<C> {
         &descriptors,
         msgs.clone(),
         self.reasoning.clone(),
+        &headers,
         sender.clone(),
       )
       .await?;
@@ -195,6 +215,7 @@ impl<C: Clone> Default for AgentLoop<C> {
       reasoning: None,
       tools: Default::default(),
       subagents: Default::default(),
+      session_header: None,
     }
   }
 }
@@ -216,6 +237,7 @@ pub async fn prompt(
   tools: &[AgentToolDescriptor],
   messages: Vec<OpenAiMessage>,
   reasoning: Option<OpenAiReasoningConfig>,
+  headers: &[(impl AsRef<str>, impl AsRef<str>)],
   sender: Sender<AgentMessageChunk>,
 ) -> Result<(ConversationMessage, AgentUsage), Error> {
   let request = OpenAiChatCompletionRequest {
@@ -248,6 +270,9 @@ pub async fn prompt(
       if let Some(bearer) = token {
         req = req.header("Authorization", format!("Bearer {}", bearer));
       }
+      for (name, value) in headers {
+        req = req.header(name.as_ref(), value.as_ref());
+      }
       req.send().await
     };
 
@@ -271,7 +296,7 @@ pub async fn prompt(
   #[cfg(target_arch = "wasm32")]
   let stream = {
     let body = serde_json::to_string(&request)?;
-    fetch_stream(&url, model, &body).await?
+    fetch_stream(&url, model, &body, headers).await?
   };
   consume_sse(stream, &sender).await
 }
@@ -455,25 +480,31 @@ async fn fetch_stream(
   url: &str,
   model: &impl OpenAiCompatible,
   body: &str,
+  headers: &[(impl AsRef<str>, impl AsRef<str>)],
 ) -> Result<std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, Error>>>>, Error> {
   use futures_util::stream;
   use wasm_bindgen::JsCast;
 
   let fetch = async |token: Option<&str>| -> Result<web_sys::Response, Error> {
-    let headers =
+    let header_map =
       web_sys::Headers::new().map_err(|_| Error::external("failed to create fetch headers"))?;
-    headers
+    header_map
       .set("Content-Type", "application/json")
       .map_err(|_| Error::external("failed to set Content-Type"))?;
     if let Some(bearer) = token {
-      headers
+      header_map
         .set("Authorization", &format!("Bearer {}", bearer))
         .map_err(|_| Error::external("failed to set Authorization"))?;
+    }
+    for (name, value) in headers {
+      header_map
+        .set(name.as_ref(), value.as_ref())
+        .map_err(|_| Error::external("failed to set custom header"))?;
     }
 
     let init = web_sys::RequestInit::new();
     init.set_method("POST");
-    init.set_headers(&headers.into());
+    init.set_headers(&header_map.into());
     init.set_body(&wasm_bindgen::JsValue::from_str(body));
 
     let request = web_sys::Request::new_with_str_and_init(url, &init)
@@ -530,6 +561,20 @@ async fn fetch_stream(
     let array = value.dyn_into::<js_sys::Uint8Array>().ok()?;
     Some((Ok(Bytes::from(array.to_vec())), reader))
   })))
+}
+
+fn generate_run_id() -> String {
+  let mut res = String::with_capacity(16);
+  for _ in 0..16 {
+    res.push(rand::random_range('a'..='z'));
+  }
+  res
+}
+
+/// Helper function for sending empty headers with a [prompt] request.
+#[inline(always)]
+pub fn empty_headers() -> Vec<(&'static str, &'static str)> {
+  vec![]
 }
 
 #[cfg(test)]
@@ -1244,7 +1289,7 @@ mod network_tests {
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let drainer = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    let (message, _) = prompt(&model, &[], vec![], None, tx).await.unwrap();
+    let (message, _) = prompt(&model, &[], vec![], None, &empty_headers(), tx).await.unwrap();
     drainer.abort();
 
     let ConversationMessage::Assistant { content, .. } = message else {
@@ -1280,7 +1325,7 @@ mod wasm_tests {
       api_key: String::new(),
       model: "test".to_string(),
     };
-    let result = fetch_stream("http://127.0.0.1:1/v1/chat/completions", &model, "{}").await;
+    let result = fetch_stream("http://127.0.0.1:1/v1/chat/completions", &model, "{}", &empty_headers()).await;
     assert!(result.is_err());
   }
 }
