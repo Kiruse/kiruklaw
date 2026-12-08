@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#[cfg(not(target_arch = "wasm32"))]
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::iter::Iterator;
@@ -11,7 +10,6 @@ use futures_util::StreamExt;
 
 use log::{info, trace, warn};
 use sse_core::{SseEvent, SseStream, SseStreamError};
-use tokio::sync::mpsc::Sender;
 use web_time::Instant;
 
 use crate::error::Error;
@@ -44,8 +42,6 @@ pub struct AgentLoop<C: Clone = ()> {
   pub tools: HashMap<String, Toolset<C>>,
   /// Subagents that this agent may invoke. PLACEHOLDER.
   pub subagents: HashMap<String, AgentLoop<C>>,
-  /// Optional header name for loop run sessions for APIs that support it.
-  pub session_header: Option<String>,
 }
 
 impl<C: Clone> AgentLoop<C> {
@@ -85,30 +81,8 @@ impl<C: Clone> AgentLoop<C> {
     }
   }
 
-  pub fn with_session_header(self, header: impl Into<String>) -> Self {
-    Self {
-      session_header: Some(header.into()),
-      ..self
-    }
-  }
-
-  pub async fn run(
-    &mut self,
-    model: &impl OpenAiCompatible,
-    ctx: ContextProvider<'_, C>,
-    conversation: &mut Conversation,
-    sender: Sender<AgentMessageChunk>,
-  ) -> Result<AgentLoopResponse, Error> {
-    let mut msgs = self.strip_tool_history(conversation.as_openai_msgs());
-    let headers = if let Some(session_header) = &self.session_header {
-      vec![(session_header.clone(), generate_run_id())]
-    } else {
-      vec![]
-    };
-    let headers = headers
-      .iter()
-      .map(|(name, value)| (name.as_str(), value.as_str()))
-      .collect::<Vec<_>>();
+  pub async fn run(&mut self, driver: &mut impl AgentLoopDriver<C>) -> Result<AgentLoopResponse, Error> {
+    let mut msgs = self.strip_tool_history(driver.conversation_mut().as_openai_msgs());
 
     let descriptors: Vec<AgentToolDescriptor> =
       self.tools.values().flat_map(|ts| ts.tools()).collect();
@@ -117,13 +91,15 @@ impl<C: Clone> AgentLoop<C> {
     let mut total_usage = AgentUsage::default();
     let mut last_step_usage = AgentUsage::default();
     for step in 0..self.max_steps {
+      driver.begin_iteration(step).await?;
+      let headers = driver.additional_headers(step).collect::<Vec<_>>();
       let (response, usage) = prompt(
-        model,
+        &driver.model(),
         &descriptors,
         msgs.clone(),
         self.reasoning.clone(),
         &headers,
-        sender.clone(),
+        |chunk| driver.handle_chunk(chunk),
       )
       .await?;
       total_usage += usage.clone();
@@ -131,7 +107,7 @@ impl<C: Clone> AgentLoop<C> {
 
       let tool_calls = response.tool_calls();
 
-      conversation.push(response.clone());
+      driver.conversation_mut().push(response.clone());
       msgs.push(response.into());
 
       if tool_calls.is_empty() {
@@ -150,8 +126,7 @@ impl<C: Clone> AgentLoop<C> {
           Some(ts) => {
             let res = ts
               .handle(
-                ctx
-                  .ctx(ts, &tc.name)
+                driver.tool_context(ts, &tc.name)
                   .map_err(|e| Error::External(format!("{e}")))?,
                 bare_name,
                 tc.arguments,
@@ -167,8 +142,9 @@ impl<C: Clone> AgentLoop<C> {
         };
 
         let response = ConversationMessage::tool(tc.id, response);
-        conversation.push(response.clone());
+        driver.conversation_mut().push(response.clone());
         msgs.push(response.into());
+        driver.end_iteration(step).await?;
       }
     }
 
@@ -215,7 +191,6 @@ impl<C: Clone> Default for AgentLoop<C> {
       reasoning: None,
       tools: Default::default(),
       subagents: Default::default(),
-      session_header: None,
     }
   }
 }
@@ -230,6 +205,45 @@ pub struct AgentLoopResponse {
   pub last_step: AgentUsage,
 }
 
+/// Provides the [AgentLoop::run] method with various dynamic instructions & callbacks.
+pub trait AgentLoopDriver<Ctx: Clone> {
+  /// Called at the start of an [AgentLoop::run] iteration. Useful for e.g.
+  /// rebuilding context in order to reflect changes from the last tool calls.
+  #[allow(unused)]
+  fn begin_iteration(&mut self, step: u8) -> impl Future<Output = anyhow::Result<()>> {
+    async { Ok(()) }
+  }
+
+  /// Called at the end of an [AgentLoop::run] iteration.
+  #[allow(unused)]
+  fn end_iteration(&mut self, step: u8) -> impl Future<Output = anyhow::Result<()>> {
+    async { Ok(()) }
+  }
+
+  /// Get the model to use for this [AgentLoop::run] call.
+  fn model(&self) -> impl OpenAiCompatible;
+
+  /// Get a mutable [Conversation]. During the [AgentLoop::run] call, the procedure
+  /// pushes AI responses & tool results to this conversation.
+  fn conversation_mut(&self) -> &mut Conversation;
+
+  /// Produce the context for the given tool call.
+  fn tool_context(&self, toolset: &Toolset<Ctx>, tool: &str) -> Result<Ctx, anyhow::Error>;
+
+  /// Handle an incoming [AgentMessageChunk] as part of a streamed response.
+  /// Default implementation simply ignores the chunk.
+  #[allow(unused)]
+  fn handle_chunk(&self, chunk: AgentMessageChunk) -> impl Future<Output = anyhow::Result<()>> {
+    async { Ok(()) }
+  }
+
+  /// Additional headers to attach to the request at the given iteration.
+  #[allow(unused)]
+  fn additional_headers(&self, step: u8) -> impl Iterator<Item = (Cow<'_, str>, Cow<'_, str>)> {
+    std::iter::empty()
+  }
+}
+
 /// Request a single prompt from the LLM endpoint. Does not handle
 /// or resolve tool calls, and uses MPSC for SSE events.
 pub async fn prompt(
@@ -238,7 +252,7 @@ pub async fn prompt(
   messages: Vec<OpenAiMessage>,
   reasoning: Option<OpenAiReasoningConfig>,
   headers: &[(impl AsRef<str>, impl AsRef<str>)],
-  sender: Sender<AgentMessageChunk>,
+  chunk_handler: impl AsyncFn(AgentMessageChunk) -> anyhow::Result<()>,
 ) -> Result<(ConversationMessage, AgentUsage), Error> {
   let request = OpenAiChatCompletionRequest {
     model: model.model().to_string(),
@@ -298,7 +312,7 @@ pub async fn prompt(
     let body = serde_json::to_string(&request)?;
     fetch_stream(&url, model, &body, headers).await?
   };
-  consume_sse(stream, &sender).await
+  consume_sse(stream, chunk_handler).await
 }
 
 /// Consume an SSE byte stream of OpenAI chat-completion chunks, forwarding
@@ -312,7 +326,7 @@ pub async fn prompt(
 /// resolved by the caller, so this runs — and is tested — on all targets.
 async fn consume_sse<S>(
   stream: S,
-  sender: &Sender<AgentMessageChunk>,
+  sender: impl AsyncFn(AgentMessageChunk) -> anyhow::Result<()>,
 ) -> Result<(ConversationMessage, AgentUsage), Error>
 where
   S: futures_util::TryStream<Error = Error> + Unpin,
@@ -338,12 +352,9 @@ where
 
     if data == "[DONE]" {
       if !done_sent {
-        sender
-          .send(AgentMessageChunk::Done {
-            reason: FinishReason::Stop,
-          })
-          .await
-          .log_warn(None);
+        sender(AgentMessageChunk::Done {
+          reason: FinishReason::Stop,
+        }).await.log_warn(None);
       }
       break;
     }
@@ -363,34 +374,26 @@ where
     if let Some(delta) = choice.map(|choice| &choice.delta) {
       if let Some(content) = &delta.content {
         content_acc.push_str(content);
-        sender
-          .send(AgentMessageChunk::Content {
-            text: content.clone(),
-          })
-          .await
-          .log_warn(None);
+        sender(AgentMessageChunk::Content {
+          text: content.clone(),
+        }).await.log_warn(None);
       }
 
       if let Some(text) = delta.reasoning() {
         if !text.is_empty() {
-          sender
-            .send(AgentMessageChunk::Reasoning { text: text.clone() })
-            .await
-            .log_warn(None);
+          sender(AgentMessageChunk::Reasoning { text: text.clone() })
+            .await.log_warn(None);
         }
       }
 
       for tc in &delta.tool_calls {
         if let Some(id) = &tc.id {
           let name = tc.function.name.clone().unwrap_or_default();
-          sender
-            .send(AgentMessageChunk::ToolCallStart {
-              index: tc.index,
-              id: id.clone(),
-              name: name.clone(),
-            })
-            .await
-            .log_warn(None);
+          sender(AgentMessageChunk::ToolCallStart {
+            index: tc.index,
+            id: id.clone(),
+            name: name.clone(),
+          }).await.log_warn(None);
           while tool_calls_acc.len() <= tc.index {
             tool_calls_acc.push(Default::default());
           }
@@ -406,13 +409,10 @@ where
             tool_calls_acc[tc.index].arguments.push_str(args);
           }
           if !args.is_empty() {
-            sender
-              .send(AgentMessageChunk::ToolCallArgs {
-                index: tc.index,
-                args: args.clone(),
-              })
-              .await
-              .log_warn(None);
+            sender(AgentMessageChunk::ToolCallArgs {
+              index: tc.index,
+              args: args.clone(),
+            }).await.log_warn(None);
           }
         }
       }
@@ -428,10 +428,8 @@ where
           "content_filter" => FinishReason::ContentFilter,
           _ => FinishReason::Stop,
         };
-        sender
-          .send(AgentMessageChunk::Done { reason: finish })
-          .await
-          .log_warn(None);
+        sender(AgentMessageChunk::Done { reason: finish })
+          .await.log_warn(None);
       }
     }
 
@@ -447,29 +445,6 @@ where
     ConversationMessage::assistant(content_acc, tool_calls_acc),
     usage,
   ))
-}
-
-/// Provides context to [AgentLoop::run] invokations.
-pub enum ContextProvider<'a, C: Clone> {
-  Owned(C),
-  Factory(Box<dyn Fn(&Toolset<C>, &str) -> Result<C, anyhow::Error> + 'a>),
-}
-
-impl<'a, C: Clone> ContextProvider<'a, C> {
-  pub fn owned(ctx: C) -> Self {
-    Self::Owned(ctx)
-  }
-
-  pub fn factory(cb: impl Fn(&Toolset<C>, &str) -> Result<C, anyhow::Error> + 'a) -> Self {
-    Self::Factory(Box::new(cb))
-  }
-
-  fn ctx(&self, toolset: &Toolset<C>, tool: &str) -> Result<C, anyhow::Error> {
-    match self {
-      Self::Owned(ctx) => Ok(ctx.clone()),
-      Self::Factory(cb) => cb(toolset, tool),
-    }
-  }
 }
 
 /// Issue the chat-completion request as a raw browser `fetch` and expose
@@ -563,14 +538,6 @@ async fn fetch_stream(
   })))
 }
 
-fn generate_run_id() -> String {
-  let mut res = String::with_capacity(16);
-  for _ in 0..16 {
-    res.push(rand::random_range('a'..='z'));
-  }
-  res
-}
-
 /// Helper function for sending empty headers with a [prompt] request.
 #[inline(always)]
 pub fn empty_headers() -> Vec<(&'static str, &'static str)> {
@@ -615,8 +582,12 @@ mod tests {
   ) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(256);
     let stream = futures_util::stream::iter(chunks).map(|chunk| chunk.map(Bytes::from));
-    let result = consume_sse(stream, &tx).await;
-    drop(tx);
+    let result = consume_sse(stream, async move |chunk| {
+      tx.send(chunk)
+        .await
+        .map_err(|err| anyhow::Error::msg(err.to_string()))
+    })
+    .await;
     let mut events = Vec::new();
     while let Some(event) = rx.recv().await {
       events.push(event);
@@ -921,6 +892,7 @@ mod tests {
 mod network_tests {
   use super::*;
   use crate::{AgentToolset, OpenAiCompatibleConfig, toolset};
+  use std::cell::UnsafeCell;
   use std::sync::{Arc, Mutex};
 
   #[derive(Default)]
@@ -1089,6 +1061,42 @@ mod network_tests {
     format!("http://127.0.0.1:{port}/v1")
   }
 
+  /// Test driver wiring [AgentLoop::run] to a fixed model, an owned
+  /// conversation and a chunk channel. The conversation lives in an
+  /// `UnsafeCell` because [AgentLoopDriver::conversation_mut] hands out
+  /// `&mut` from `&self`; the loop never holds two such borrows at once.
+  struct LoopDriver {
+    model: OpenAiCompatibleConfig,
+    conversation: UnsafeCell<Conversation>,
+    stream_tx: tokio::sync::mpsc::Sender<AgentMessageChunk>,
+  }
+
+  impl AgentLoopDriver<()> for LoopDriver {
+    fn model(&self) -> impl OpenAiCompatible {
+      self.model.clone()
+    }
+
+    fn conversation_mut(&self) -> &mut Conversation {
+      // SAFETY: single-threaded test; `run` borrows the conversation
+      // transiently, one statement at a time.
+      unsafe { &mut *self.conversation.get() }
+    }
+
+    fn tool_context(&self, _toolset: &Toolset<()>, _tool: &str) -> Result<(), anyhow::Error> {
+      Ok(())
+    }
+
+    fn handle_chunk(&self, chunk: AgentMessageChunk) -> impl Future<Output = anyhow::Result<()>> {
+      async move {
+        self
+          .stream_tx
+          .send(chunk)
+          .await
+          .map_err(|err| anyhow::Error::msg(err.to_string()))
+      }
+    }
+  }
+
   /// Regression: `AgentLoop::run` dispatched the full namespaced tool name
   /// (`probe--record`) into the toolset's `handle`, whose arms match bare
   /// tool names only — every tool call came back "Error: unknown tool".
@@ -1124,15 +1132,18 @@ mod network_tests {
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let drainer = tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
-    agent_loop
-      .run(&model, ContextProvider::owned(()), &mut conversation, tx)
-      .await
-      .unwrap();
+    let mut driver = LoopDriver {
+      model,
+      conversation: UnsafeCell::new(conversation),
+      stream_tx: tx,
+    };
+
+    agent_loop.run(&mut driver).await.unwrap();
     drainer.abort();
 
     assert_eq!(recorded.lock().unwrap().as_slice(), ["hello".to_string()]);
     // user → assistant(tool call) → tool result → assistant(final)
-    assert_eq!(conversation.messages.len(), 4);
+    assert_eq!(driver.conversation.into_inner().messages.len(), 4);
   }
 
   /// With `retain_tool_history`, only the most recent turns keep their
@@ -1219,11 +1230,15 @@ mod network_tests {
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let drainer = tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
-    agent_loop
-      .run(&model, ContextProvider::owned(()), &mut conversation, tx)
-      .await
-      .unwrap();
+    let mut driver = LoopDriver {
+      model,
+      conversation: UnsafeCell::new(conversation),
+      stream_tx: tx,
+    };
+
+    agent_loop.run(&mut driver).await.unwrap();
     drainer.abort();
+    let conversation = driver.conversation.into_inner();
 
     // All tool calls still execute despite the stripped history.
     assert_eq!(
@@ -1287,10 +1302,9 @@ mod network_tests {
       refreshed: std::sync::atomic::AtomicBool::new(false),
     };
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    let drainer = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    let (message, _) = prompt(&model, &[], vec![], None, &empty_headers(), tx).await.unwrap();
-    drainer.abort();
+    let (message, _) = prompt(&model, &[], vec![], None, &empty_headers(), async |_| Ok(()))
+      .await
+      .unwrap();
 
     let ConversationMessage::Assistant { content, .. } = message else {
       panic!("expected an assistant message");

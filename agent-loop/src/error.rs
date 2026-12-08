@@ -14,6 +14,8 @@ pub enum Error {
   Unauthorized,
   #[error("External error: {0}")]
   External(String),
+  #[error("Agent loop iteration error: {0}")]
+  Delegated(String),
 }
 
 impl Error {
@@ -33,5 +35,11 @@ impl Error {
 
   pub fn external(msg: impl Into<String>) -> Self {
     Self::External(msg.into())
+  }
+}
+
+impl From<anyhow::Error> for Error {
+  fn from(value: anyhow::Error) -> Self {
+    Self::Delegated(value.to_string())
   }
 }

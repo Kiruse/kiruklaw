@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use std::borrow::Cow;
+use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 
@@ -6,7 +8,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 use ratatui::prelude::*;
 
 use kiruklaw_agent_loop::{
-  AgentLoop, AgentMessageChunk, ContextProvider, Conversation, ConversationMessage, FinishReason,
+  AgentLoop, AgentLoopDriver, AgentMessageChunk, Conversation, ConversationMessage, FinishReason,
+  OpenAiCompatible, OpenAiCompatibleConfig, Toolset,
 };
 
 use crate::commands::{self, Command, compute_completions};
@@ -438,7 +441,7 @@ impl App {
     self.completion_selected = 0;
 
     if input.starts_with('/') {
-      if let Err(err) = self.handle_command(&input) {
+      if let Err(_err) = self.handle_command(&input) {
         todo!()
       }
       return;
@@ -480,7 +483,7 @@ impl App {
 
     let (stream_tx, stream_rx) = mpsc::channel(256);
     let (done_tx, done_rx) = mpsc::channel(1);
-    let mut conversation = self.conversation.clone();
+    let conversation = self.conversation.clone();
 
     self.is_generating = true;
     self.stream_rx = Some(stream_rx);
@@ -496,20 +499,54 @@ impl App {
       match rt {
         Ok(rt) => rt.block_on(async move {
           let mut agent_loop = AgentLoop::default();
-          let _ = agent_loop
-            .run(
-              &model,
-              ContextProvider::Owned(()),
-              &mut conversation,
-              stream_tx,
-            )
-            .await;
-          let _ = done_tx.send(conversation).await;
+          let mut driver = AppDriver {
+            model,
+            conversation: UnsafeCell::new(conversation),
+            stream_tx,
+          };
+          let _ = agent_loop.run(&mut driver).await;
+          let _ = done_tx.send(driver.conversation.into_inner()).await;
         }),
         Err(_) => {
           let _ = done_tx.blocking_send(conversation);
         }
       }
     });
+  }
+}
+
+/// Drives [AgentLoop] for a single chat turn: it prompts the configured
+/// model, streams chunks to the UI thread and owns the turn's
+/// conversation, which is handed back once the loop finishes.
+struct AppDriver {
+  model: OpenAiCompatibleConfig,
+  conversation: UnsafeCell<Conversation>,
+  stream_tx: mpsc::Sender<AgentMessageChunk>,
+}
+
+impl AgentLoopDriver<()> for AppDriver {
+  fn model(&self) -> impl OpenAiCompatible {
+    self.model.clone()
+  }
+
+  fn conversation_mut(&self) -> &mut Conversation {
+    // SAFETY: the driver lives on the agent thread with its own
+    // single-threaded runtime, and the loop borrows the conversation
+    // transiently, one statement at a time.
+    unsafe { &mut *self.conversation.get() }
+  }
+
+  fn tool_context(&self, _toolset: &Toolset<()>, _tool: &str) -> Result<(), anyhow::Error> {
+    Ok(())
+  }
+
+  fn handle_chunk(&self, chunk: AgentMessageChunk) -> impl Future<Output = anyhow::Result<()>> {
+    let stream_tx = self.stream_tx.clone();
+    async move {
+      stream_tx
+        .send(chunk)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))
+    }
   }
 }
