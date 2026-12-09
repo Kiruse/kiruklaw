@@ -112,7 +112,7 @@ impl ConversationMessage {
   }
 }
 
-impl Into<ConversationMessage> for OpenAiMessage {
+impl<T> Into<ConversationMessage> for OpenAiMessage<T> {
   fn into(self) -> ConversationMessage {
     match self.role {
       OpenAiRole::System => {
@@ -139,8 +139,8 @@ impl Into<ConversationMessage> for OpenAiMessage {
   }
 }
 
-impl Into<OpenAiMessage> for ConversationMessage {
-  fn into(self) -> OpenAiMessage {
+impl<T: Default> Into<OpenAiMessage<T>> for ConversationMessage {
+  fn into(self) -> OpenAiMessage<T> {
     match self {
       ConversationMessage::System { content } => {
         OpenAiMessage {
@@ -183,8 +183,8 @@ impl Into<OpenAiMessage> for ConversationMessage {
   }
 }
 
-impl Into<OpenAiMessage> for &ConversationMessage {
-  fn into(self) -> OpenAiMessage {
+impl<T: Default> Into<OpenAiMessage<T>> for &ConversationMessage {
+  fn into(self) -> OpenAiMessage<T> {
     match self {
       ConversationMessage::System { content } => {
         OpenAiMessage {

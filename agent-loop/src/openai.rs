@@ -2,13 +2,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct OpenAiMessage {
+pub struct OpenAiMessage<Tag = String> {
   pub role: OpenAiRole,
   pub content: String,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub tool_calls: Option<Vec<OpenAiToolCall>>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub tool_call_id: Option<String>,
+  /// An optional, local-only tag for identification that is never serialized.
+  #[serde(skip)]
+  pub tag: Option<Tag>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -36,9 +39,10 @@ pub struct OpenAiToolCallFunction {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct OpenAiChatCompletionRequest<'a> {
+#[serde(bound = "")]
+pub struct OpenAiChatCompletionRequest<'a, Tag = String> {
   pub model: String,
-  pub messages: &'a[OpenAiMessage],
+  pub messages: &'a[OpenAiMessage<Tag>],
   pub stream: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub stream_options: Option<OpenAiStreamOptions>,

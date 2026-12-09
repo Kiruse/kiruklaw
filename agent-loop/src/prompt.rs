@@ -61,7 +61,7 @@ impl<C: Clone> AgentLoop<C> {
     }
   }
 
-  pub async fn run(&mut self, driver: &mut impl AgentLoopDriver<C>) -> Result<AgentLoopResponse, Error> {
+  pub async fn run<T>(&mut self, driver: &mut impl AgentLoopDriver<C, T>) -> Result<AgentLoopResponse, Error> {
     let descriptors: Vec<AgentToolDescriptor> =
       self.tools.values().flat_map(|ts| ts.tools()).collect();
 
@@ -154,7 +154,7 @@ pub struct AgentLoopResponse {
 }
 
 /// Provides the [AgentLoop::run] method with various dynamic instructions & callbacks.
-pub trait AgentLoopDriver<Ctx: Clone> {
+pub trait AgentLoopDriver<Ctx: Clone, Tag = String> {
   /// Called at the start of an [AgentLoop::run] iteration. Useful for e.g.
   /// rebuilding context in order to reflect changes from the last tool calls.
   #[allow(unused)]
@@ -172,7 +172,7 @@ pub trait AgentLoopDriver<Ctx: Clone> {
   fn model(&self) -> impl OpenAiCompatible;
 
   /// Get the chat messages to send to the agent.
-  fn as_messages(&self) -> &[OpenAiMessage];
+  fn as_messages(&self) -> &[OpenAiMessage<Tag>];
 
   /// Produce the context for the given tool call.
   fn tool_context(&self, toolset: &Toolset<Ctx>, tool: &str) -> Result<Ctx, anyhow::Error>;
@@ -198,15 +198,15 @@ pub trait AgentLoopDriver<Ctx: Clone> {
 
 /// Request a single prompt from the LLM endpoint. Does not handle
 /// or resolve tool calls, and uses MPSC for SSE events.
-pub async fn prompt(
+pub async fn prompt<Tag>(
   model: &impl OpenAiCompatible,
   tools: &[AgentToolDescriptor],
-  messages: &[OpenAiMessage],
+  messages: &[OpenAiMessage<Tag>],
   reasoning: Option<OpenAiReasoningConfig>,
   headers: &[(impl AsRef<str>, impl AsRef<str>)],
   chunk_handler: impl AsyncFn(AgentMessageChunk) -> anyhow::Result<()>,
 ) -> Result<(ConversationMessage, AgentUsage), Error> {
-  let request = OpenAiChatCompletionRequest {
+  let request = OpenAiChatCompletionRequest::<'_, Tag> {
     model: model.model().to_string(),
     messages,
     stream: true,
@@ -1158,7 +1158,7 @@ mod network_tests {
       refreshed: std::sync::atomic::AtomicBool::new(false),
     };
 
-    let (message, _) = prompt(&model, &[], &[], None, &empty_headers(), async |_| Ok(()))
+    let (message, _) = prompt::<String>(&model, &[], &[], None, &empty_headers(), async |_| Ok(()))
       .await
       .unwrap();
 
