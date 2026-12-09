@@ -14,9 +14,9 @@ use web_time::Instant;
 
 use crate::error::Error;
 use crate::{
-  AgentMessageChunk, AgentToolDescriptor, AgentUsage, Conversation, ConversationMessage,
+  AgentMessageChunk, AgentToolDescriptor, AgentUsage, ConversationMessage,
   FinishReason, Loggable, OpenAiCompatible, OpenAiChatCompletionChunk, OpenAiChatCompletionRequest,
-  OpenAiMessage, OpenAiReasoningConfig, OpenAiRole, OpenAiStreamOptions, ToolCall, Toolset,
+  OpenAiMessage, OpenAiReasoningConfig, OpenAiStreamOptions, ToolCall, Toolset,
 };
 
 /// Agentic loop configuration.
@@ -30,12 +30,6 @@ use crate::{
 /// **Note** that [AgentLoop::subagents] is currently an unused placeholder.
 pub struct AgentLoop<C: Clone = ()> {
   pub max_steps: u8,
-  pub persona: Option<String>,
-  /// If set, max number of turns that will retain tool use history so the
-  /// agent sees what they've just done. One turn includes all assistant
-  /// messages in between two user prompts (counting the yet missing next
-  /// user prompt as the very first).
-  pub retain_tool_history: Option<usize>,
   /// Reasoning request configuration, forwarded to the LLM endpoint as the
   /// unified (OpenRouter-style) `reasoning` parameter. `None` disables it.
   pub reasoning: Option<OpenAiReasoningConfig>,
@@ -47,20 +41,6 @@ pub struct AgentLoop<C: Clone = ()> {
 impl<C: Clone> AgentLoop<C> {
   pub fn with_max_steps(self, max_steps: u8) -> Self {
     Self { max_steps, ..self }
-  }
-
-  pub fn with_persona(self, persona: String) -> Self {
-    Self {
-      persona: Some(persona),
-      ..self
-    }
-  }
-
-  pub fn with_retain_tool_history(self, retain_tool_history: Option<usize>) -> Self {
-    Self {
-      retain_tool_history,
-      ..self
-    }
   }
 
   pub fn with_reasoning(self, reasoning: Option<OpenAiReasoningConfig>) -> Self {
@@ -82,8 +62,6 @@ impl<C: Clone> AgentLoop<C> {
   }
 
   pub async fn run(&mut self, driver: &mut impl AgentLoopDriver<C>) -> Result<AgentLoopResponse, Error> {
-    let mut msgs = self.strip_tool_history(driver.conversation_mut().as_openai_msgs());
-
     let descriptors: Vec<AgentToolDescriptor> =
       self.tools.values().flat_map(|ts| ts.tools()).collect();
 
@@ -96,7 +74,7 @@ impl<C: Clone> AgentLoop<C> {
       let (response, usage) = prompt(
         &driver.model(),
         &descriptors,
-        msgs.clone(),
+        driver.as_messages(),
         self.reasoning.clone(),
         &headers,
         |chunk| driver.handle_chunk(chunk),
@@ -107,8 +85,7 @@ impl<C: Clone> AgentLoop<C> {
 
       let tool_calls = response.tool_calls();
 
-      driver.conversation_mut().push(response.clone());
-      msgs.push(response.into());
+      driver.handle_response(response.clone());
 
       if tool_calls.is_empty() {
         last_step = step;
@@ -142,10 +119,9 @@ impl<C: Clone> AgentLoop<C> {
         };
 
         let response = ConversationMessage::tool(tc.id, response);
-        driver.conversation_mut().push(response.clone());
-        msgs.push(response.into());
-        driver.end_iteration(step).await?;
+        driver.handle_response(response);
       }
+      driver.end_iteration(step).await?;
     }
 
     Ok(AgentLoopResponse {
@@ -154,40 +130,12 @@ impl<C: Clone> AgentLoop<C> {
       last_step: last_step_usage,
     })
   }
-
-  pub fn strip_tool_history(&self, msgs: Vec<OpenAiMessage>) -> Vec<OpenAiMessage> {
-    let Some(retain) = self.retain_tool_history else { return msgs };
-
-    // Turns start at each user prompt (a leading assistant block whose
-    // opening user prompt is still missing counts as its own turn).
-    let retain_msgs: usize = msgs
-      .chunk_by(|_, msg2| !matches!(msg2.role, OpenAiRole::User))
-      .rev()
-      .take(retain)
-      .map(|chunk| chunk.len())
-      .sum();
-    let strip_until = msgs.len() - retain_msgs;
-
-    msgs
-      .into_iter()
-      .enumerate()
-      .filter(|(i, msg)| *i >= strip_until || !matches!(msg.role, OpenAiRole::Tool))
-      .map(|(i, mut msg)| {
-        if i < strip_until {
-          msg.tool_calls = None;
-        }
-        msg
-      })
-      .collect()
-  }
 }
 
 impl<C: Clone> Default for AgentLoop<C> {
   fn default() -> Self {
     Self {
       max_steps: 20,
-      persona: None,
-      retain_tool_history: None,
       reasoning: None,
       tools: Default::default(),
       subagents: Default::default(),
@@ -223,9 +171,8 @@ pub trait AgentLoopDriver<Ctx: Clone> {
   /// Get the model to use for this [AgentLoop::run] call.
   fn model(&self) -> impl OpenAiCompatible;
 
-  /// Get a mutable [Conversation]. During the [AgentLoop::run] call, the procedure
-  /// pushes AI responses & tool results to this conversation.
-  fn conversation_mut(&self) -> &mut Conversation;
+  /// Get the chat messages to send to the agent.
+  fn as_messages(&self) -> &[OpenAiMessage];
 
   /// Produce the context for the given tool call.
   fn tool_context(&self, toolset: &Toolset<Ctx>, tool: &str) -> Result<Ctx, anyhow::Error>;
@@ -236,6 +183,11 @@ pub trait AgentLoopDriver<Ctx: Clone> {
   fn handle_chunk(&self, chunk: AgentMessageChunk) -> impl Future<Output = anyhow::Result<()>> {
     async { Ok(()) }
   }
+
+  /// Handle a [ConversationMessage::Assistant] OR [ConversationMessage::Tool]
+  /// that is emitted during an iteration.
+  #[allow(unused)]
+  fn handle_response(&mut self, response: ConversationMessage) {}
 
   /// Additional headers to attach to the request at the given iteration.
   #[allow(unused)]
@@ -249,7 +201,7 @@ pub trait AgentLoopDriver<Ctx: Clone> {
 pub async fn prompt(
   model: &impl OpenAiCompatible,
   tools: &[AgentToolDescriptor],
-  messages: Vec<OpenAiMessage>,
+  messages: &[OpenAiMessage],
   reasoning: Option<OpenAiReasoningConfig>,
   headers: &[(impl AsRef<str>, impl AsRef<str>)],
   chunk_handler: impl AsyncFn(AgentMessageChunk) -> anyhow::Result<()>,
@@ -547,7 +499,6 @@ pub fn empty_headers() -> Vec<(&'static str, &'static str)> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::{OpenAiToolCall, OpenAiToolCallFunction};
   use bytes::Bytes;
 
   #[cfg(target_arch = "wasm32")]
@@ -795,94 +746,6 @@ mod tests {
       assert_eq!(event_labels(&events), ["content:hey", "done:stop"]);
     }
   );
-  cross_test!(
-    /// `strip_tool_history` keeps the tool traffic of the most recent
-    /// `retain_tool_history` turns and strips it from every older turn:
-    /// tool results are dropped and assistant `tool_calls` cleared, while
-    /// all other messages keep their order and text. `None` is a no-op,
-    /// `Some(0)` strips everything, and a retain count larger than the
-    /// number of turns keeps everything.
-    strip_tool_history_retains_recent_turns {
-      fn user(text: &str) -> OpenAiMessage {
-        OpenAiMessage { role: OpenAiRole::User, content: text.to_string(), ..Default::default() }
-      }
-      fn assistant_with_tools(text: &str) -> OpenAiMessage {
-        OpenAiMessage {
-          role: OpenAiRole::Assistant,
-          content: text.to_string(),
-          tool_calls: Some(vec![OpenAiToolCall {
-            id: "t0".to_string(),
-            ty: "function".to_string(),
-            function: OpenAiToolCallFunction {
-              name: "probe--record".to_string(),
-              arguments: "{}".to_string(),
-            },
-          }]),
-          ..Default::default()
-        }
-      }
-      fn tool_result() -> OpenAiMessage {
-        OpenAiMessage {
-          role: OpenAiRole::Tool,
-          content: "result".to_string(),
-          tool_call_id: Some("t0".to_string()),
-          ..Default::default()
-        }
-      }
-      fn assistant(text: &str) -> OpenAiMessage {
-        OpenAiMessage { role: OpenAiRole::Assistant, content: text.to_string(), ..Default::default() }
-      }
-
-      // [U | A(tc), T, A] | [U | A(tc), T, A] — two complete turns.
-      let msgs = vec![
-        user("q0"), assistant_with_tools("a0"), tool_result(), assistant("done0"),
-        user("q1"), assistant_with_tools("a1"), tool_result(), assistant("done1"),
-      ];
-      fn roles(out: &[OpenAiMessage]) -> Vec<(&'static str, &str)> {
-        out.iter().map(|m| match m.role {
-          OpenAiRole::User => ("user", m.content.as_str()),
-          OpenAiRole::Assistant => (
-            if m.tool_calls.is_some() { "asst+tc" } else { "asst" },
-            m.content.as_str(),
-          ),
-          OpenAiRole::Tool => ("tool", m.content.as_str()),
-          OpenAiRole::System => ("system", m.content.as_str()),
-        }).collect()
-      }
-      fn strip(retain: Option<usize>, msgs: Vec<OpenAiMessage>) -> Vec<OpenAiMessage> {
-        AgentLoop::<()>::default().with_retain_tool_history(retain).strip_tool_history(msgs)
-      }
-
-      // None: identity.
-      assert_eq!(roles(&strip(None, msgs.clone())), roles(&msgs));
-
-      // Some(0): every turn stripped — no tool results, no tool calls.
-      assert_eq!(roles(&strip(Some(0), msgs.clone())), [
-        ("user", "q0"), ("asst", "a0"), ("asst", "done0"),
-        ("user", "q1"), ("asst", "a1"), ("asst", "done1"),
-      ]);
-
-      // Some(1): only the last turn keeps its tool traffic.
-      assert_eq!(roles(&strip(Some(1), msgs.clone())), [
-        ("user", "q0"), ("asst", "a0"), ("asst", "done0"),
-        ("user", "q1"), ("asst+tc", "a1"), ("tool", "result"), ("asst", "done1"),
-      ]);
-
-      // Some(2) (and anything larger): nothing to strip.
-      assert_eq!(roles(&strip(Some(2), msgs.clone())), roles(&msgs));
-
-      // A turn is delimited by user prompts: a leading assistant block
-      // (its opening user prompt is still missing) counts as its own turn.
-      let leading = vec![
-        assistant_with_tools("a0"), tool_result(), assistant("done0"),
-        user("q1"), assistant_with_tools("a1"), tool_result(), assistant("done1"),
-      ];
-      assert_eq!(roles(&strip(Some(1), leading)), [
-        ("asst", "a0"), ("asst", "done0"),
-        ("user", "q1"), ("asst+tc", "a1"), ("tool", "result"), ("asst", "done1"),
-      ]);
-    }
-  );
 }
 
 /// Networking-backed tests: a throwaway TCP server stands in for the
@@ -892,7 +755,6 @@ mod tests {
 mod network_tests {
   use super::*;
   use crate::{AgentToolset, OpenAiCompatibleConfig, toolset};
-  use std::cell::UnsafeCell;
   use std::sync::{Arc, Mutex};
 
   #[derive(Default)]
@@ -1061,13 +923,13 @@ mod network_tests {
     format!("http://127.0.0.1:{port}/v1")
   }
 
-  /// Test driver wiring [AgentLoop::run] to a fixed model, an owned
-  /// conversation and a chunk channel. The conversation lives in an
-  /// `UnsafeCell` because [AgentLoopDriver::conversation_mut] hands out
-  /// `&mut` from `&self`; the loop never holds two such borrows at once.
+  /// Test driver wiring [AgentLoop::run] to a fixed model, a cached
+  /// message history and a chunk channel. The driver owns the history:
+  /// [AgentLoopDriver::as_messages] serves it to each request and
+  /// [AgentLoopDriver::handle_response] appends the loop's responses.
   struct LoopDriver {
     model: OpenAiCompatibleConfig,
-    conversation: UnsafeCell<Conversation>,
+    messages: Vec<OpenAiMessage>,
     stream_tx: tokio::sync::mpsc::Sender<AgentMessageChunk>,
   }
 
@@ -1076,10 +938,12 @@ mod network_tests {
       self.model.clone()
     }
 
-    fn conversation_mut(&self) -> &mut Conversation {
-      // SAFETY: single-threaded test; `run` borrows the conversation
-      // transiently, one statement at a time.
-      unsafe { &mut *self.conversation.get() }
+    fn as_messages(&self) -> &[OpenAiMessage] {
+      &self.messages
+    }
+
+    fn handle_response(&mut self, response: ConversationMessage) {
+      self.messages.push(response.into());
     }
 
     fn tool_context(&self, _toolset: &Toolset<()>, _tool: &str) -> Result<(), anyhow::Error> {
@@ -1127,14 +991,14 @@ mod network_tests {
     let mut agent_loop =
       AgentLoop::default().with_toolsets([Toolset::Immutable(Box::new(probe))].into_iter());
 
-    let mut conversation = Conversation::default();
-    conversation.push(ConversationMessage::user("record hello".to_string()));
+    let messages: Vec<OpenAiMessage> =
+      vec![ConversationMessage::user("record hello".to_string()).into()];
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let drainer = tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
     let mut driver = LoopDriver {
       model,
-      conversation: UnsafeCell::new(conversation),
+      messages,
       stream_tx: tx,
     };
 
@@ -1143,14 +1007,15 @@ mod network_tests {
 
     assert_eq!(recorded.lock().unwrap().as_slice(), ["hello".to_string()]);
     // user → assistant(tool call) → tool result → assistant(final)
-    assert_eq!(driver.conversation.into_inner().messages.len(), 4);
+    assert_eq!(driver.messages.len(), 4);
   }
 
-  /// With `retain_tool_history`, only the most recent turns keep their
-  /// tool calls & results in the prompt; earlier turns keep their text but
-  /// lose all tool traffic. The [Conversation] itself is never modified.
+  /// The driver owns message caching: every step's request carries exactly
+  /// what [AgentLoopDriver::as_messages] returns, and responses fed back
+  /// through [AgentLoopDriver::handle_response] — the seeded history
+  /// included — show up in subsequent requests.
   #[tokio::test]
-  async fn retain_tool_history_strips_older_turns_only() {
+  async fn driver_cached_messages_accumulate_across_steps() {
     let tool_call_body = |id: &str, value: &str| {
       let args = serde_json::json!({ "value": value }).to_string();
       let chunk = serde_json::json!({
@@ -1200,78 +1065,69 @@ mod network_tests {
       api_key: String::new(),
       model: "test".to_string(),
     };
-    let mut agent_loop = AgentLoop::default()
-      .with_toolsets([Toolset::Immutable(Box::new(probe))].into_iter())
-      .with_retain_tool_history(Some(1));
+    let mut agent_loop =
+      AgentLoop::default().with_toolsets([Toolset::Immutable(Box::new(probe))].into_iter());
 
-    // Seed the conversation with one completed turn of tool traffic. Turn
-    // boundaries sit on user prompts, so turn 0 spans the first four
-    // messages and the run below starts turn 1.
-    let mut conversation = Conversation::default();
-    conversation.push(ConversationMessage::user("earlier question".to_string()));
-    conversation.push(ConversationMessage::assistant(
-      "I used a tool".to_string(),
-      vec![ToolCall {
-        id: "t0".to_string(),
-        name: "probe--record".to_string(),
-        arguments: r#"{"value":"before"}"#.to_string(),
-      }],
-    ));
-    conversation.push(ConversationMessage::tool(
-      "t0".to_string(),
-      "before-run result".to_string(),
-    ));
-    conversation.push(ConversationMessage::assistant(
-      "all done earlier".to_string(),
-      vec![],
-    ));
-    conversation.push(ConversationMessage::user("record things".to_string()));
+    // Seed the history with one completed turn of tool traffic.
+    let messages: Vec<OpenAiMessage> = vec![
+      ConversationMessage::user("earlier question".to_string()).into(),
+      ConversationMessage::assistant(
+        "I used a tool".to_string(),
+        vec![ToolCall {
+          id: "t0".to_string(),
+          name: "probe--record".to_string(),
+          arguments: r#"{"value":"before"}"#.to_string(),
+        }],
+      )
+      .into(),
+      ConversationMessage::tool("t0".to_string(), "before-run result".to_string()).into(),
+      ConversationMessage::assistant("all done earlier".to_string(), vec![]).into(),
+      ConversationMessage::user("record things".to_string()).into(),
+    ];
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
     let drainer = tokio::spawn(async move { while rx.recv().await.is_some() {} });
 
     let mut driver = LoopDriver {
       model,
-      conversation: UnsafeCell::new(conversation),
+      messages,
       stream_tx: tx,
     };
 
     agent_loop.run(&mut driver).await.unwrap();
     drainer.abort();
-    let conversation = driver.conversation.into_inner();
 
-    // All tool calls still execute despite the stripped history.
+    // All tool calls execute across the run's rounds.
     assert_eq!(
       recorded.lock().unwrap().as_slice(),
       ["one".to_string(), "two".to_string()],
     );
-    // The conversation keeps the full history, including the seeded turn.
+    // The cache accumulates the full history, including the seeded turn.
     // user → asst(t0) → tool(t0) → asst → user → asst(t1) → tool(t1)
     //   → asst(t2) → tool(t2) → assistant(final)
-    assert_eq!(conversation.messages.len(), 10);
+    assert_eq!(driver.messages.len(), 10);
 
     let requests = recorded_requests.lock().unwrap();
     assert_eq!(requests.len(), 3);
 
-    // Turn 0: the seeded turn's tool traffic is gone, its text survives,
-    // and the run's opening prompt is still there.
+    // Request 0: the seeded history is sent as-is, tool traffic included.
     let req0 = requests[0].clone();
-    assert!(!req0.contains("t0"), "req0 leaked seeded tool call: {req0}");
+    assert!(req0.contains("t0"), "req0 dropped seeded tool call: {req0}");
     assert!(
-      !req0.contains("before-run result"),
-      "req0 leaked seeded tool result: {req0}",
+      req0.contains("before-run result"),
+      "req0 dropped seeded tool result: {req0}",
     );
     assert!(req0.contains("earlier question"), "{req0}");
     assert!(req0.contains("I used a tool"), "{req0}");
     assert!(req0.contains("all done earlier"), "{req0}");
     assert!(req0.contains("record things"), "{req0}");
 
-    // Turn 1: the run's first tool call & its result appear.
+    // Request 1: the run's first tool call & its result appear.
     let req1 = requests[1].clone();
     assert!(req1.contains("t1"), "{req1}");
     assert!(!req1.contains("t2"), "{req1}");
 
-    // Turn 2: rounds within the run accumulate.
+    // Request 2: rounds within the run accumulate.
     let req2 = requests[2].clone();
     assert!(req2.contains("t1"), "{req2}");
     assert!(req2.contains("t2"), "{req2}");
@@ -1302,7 +1158,7 @@ mod network_tests {
       refreshed: std::sync::atomic::AtomicBool::new(false),
     };
 
-    let (message, _) = prompt(&model, &[], vec![], None, &empty_headers(), async |_| Ok(()))
+    let (message, _) = prompt(&model, &[], &[], None, &empty_headers(), async |_| Ok(()))
       .await
       .unwrap();
 

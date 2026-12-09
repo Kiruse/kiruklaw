@@ -36,9 +36,9 @@ pub struct OpenAiToolCallFunction {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct OpenAiChatCompletionRequest {
+pub struct OpenAiChatCompletionRequest<'a> {
   pub model: String,
-  pub messages: Vec<OpenAiMessage>,
+  pub messages: &'a[OpenAiMessage],
   pub stream: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub stream_options: Option<OpenAiStreamOptions>,

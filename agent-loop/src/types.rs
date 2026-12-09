@@ -63,33 +63,8 @@ impl OpenAiCompatible for OpenAiCompatibleConfig {
   }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct Conversation {
-  pub messages: Vec<ConversationMessage>,
-}
-
-impl Conversation {
-  /// Produce an OpenAI spec standard vector of messages.
-  /// Used in the [crate::run_agent_loop] function for
-  /// optimization.
-  pub fn as_openai_msgs(&self) -> Vec<OpenAiMessage> {
-    self.messages
-      .iter()
-      .map(|msg| msg.into())
-      .collect()
-  }
-
-  /// Push a new [ConversationMessage] to this conversation.
-  pub fn push(&mut self, msg: impl Into<ConversationMessage>) {
-    self.messages.push(msg.into());
-  }
-
-  /// Add the messages from the `other` conversation to this one.
-  pub fn extend(&mut self, other: Conversation) {
-    self.messages.extend(other.messages);
-  }
-}
-
+/// Utility type for type safe agentic conversation messages
+/// that can be converted into an [OpenAiMessage] & vice versa.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConversationMessage {

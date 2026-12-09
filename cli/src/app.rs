@@ -1,6 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::borrow::Cow;
-use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 
@@ -8,8 +6,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 use ratatui::prelude::*;
 
 use kiruklaw_agent_loop::{
-  AgentLoop, AgentLoopDriver, AgentMessageChunk, Conversation, ConversationMessage, FinishReason,
-  OpenAiCompatible, OpenAiCompatibleConfig, Toolset,
+  AgentLoop, AgentLoopDriver, AgentMessageChunk, ConversationMessage, FinishReason,
+  OpenAiCompatible, OpenAiCompatibleConfig, OpenAiMessage, OpenAiRole, Toolset,
 };
 
 use crate::commands::{self, Command, compute_completions};
@@ -45,7 +43,7 @@ pub struct App {
   pub(crate) current_model: Option<String>,
   pub(crate) config_path: std::path::PathBuf,
 
-  conversation: Conversation,
+  conversation: Vec<OpenAiMessage>,
   pub(crate) messages: Vec<UiMessage>,
 
   pub(crate) input: String,
@@ -57,7 +55,7 @@ pub struct App {
 
   pub(crate) is_generating: bool,
   stream_rx: Option<mpsc::Receiver<AgentMessageChunk>>,
-  done_rx: Option<mpsc::Receiver<Conversation>>,
+  done_rx: Option<mpsc::Receiver<Vec<OpenAiMessage>>>,
   pub(crate) pending_content: String,
   pub(crate) pending_reasoning: String,
   pub(crate) pending_tool_calls: HashMap<usize, (String, String, String)>,
@@ -131,8 +129,8 @@ impl App {
     let mut done_rx = self.done_rx.take();
     if let Some(rx) = &mut done_rx {
       match rx.try_recv() {
-        Ok(conversation) => {
-          self.conversation = conversation;
+        Ok(messages) => {
+          self.conversation = messages;
           self.finalize_message();
           self.stream_rx = None;
           done_rx = None;
@@ -187,36 +185,39 @@ impl App {
       Some(std::mem::take(&mut self.pending_reasoning))
     };
 
-    for msg in &self.conversation.messages {
+    for msg in &self.conversation {
       let idx = self.messages.len();
-      let ui_msg = match msg {
-        ConversationMessage::User { content } => UiMessage::User {
-          content: content.clone(),
+      let ui_msg = match msg.role {
+        OpenAiRole::User => UiMessage::User {
+          content: msg.content.clone(),
         },
-        ConversationMessage::Assistant { content, tool_calls } => {
+        OpenAiRole::Assistant => {
           let reasoning = pending_reasoning.take();
           let has_reasoning = reasoning.as_ref().map_or(false, |r| !r.is_empty());
           if has_reasoning {
             self.collapsed.insert(idx);
           }
           UiMessage::Assistant {
-            content: content.clone(),
+            content: msg.content.clone(),
             reasoning,
-            tool_calls: tool_calls
+            tool_calls: msg
+              .tool_calls
+              .as_deref()
+              .unwrap_or(&[])
               .iter()
               .map(|tc| UiToolCall {
-                name: tc.name.clone(),
-                arguments: tc.arguments.clone(),
+                name: tc.function.name.clone(),
+                arguments: tc.function.arguments.clone(),
               })
               .collect(),
           }
         }
-        ConversationMessage::Tool { id, content } => UiMessage::Tool {
-          name: id.clone(),
-          content: content.clone(),
+        OpenAiRole::Tool => UiMessage::Tool {
+          name: msg.tool_call_id.clone().unwrap_or_default(),
+          content: msg.content.clone(),
         },
-        ConversationMessage::System { content } => UiMessage::System {
-          content: content.clone(),
+        OpenAiRole::System => UiMessage::System {
+          content: msg.content.clone(),
         },
       };
       self.messages.push(ui_msg);
@@ -455,7 +456,11 @@ impl App {
       return;
     }
 
-    self.conversation.push(ConversationMessage::user(input.clone()));
+    self.conversation.push(OpenAiMessage {
+      role: OpenAiRole::User,
+      content: input.clone(),
+      ..Default::default()
+    });
     self.messages.push(UiMessage::User { content: input });
     self.start_agent_loop();
   }
@@ -501,11 +506,11 @@ impl App {
           let mut agent_loop = AgentLoop::default();
           let mut driver = AppDriver {
             model,
-            conversation: UnsafeCell::new(conversation),
+            messages: conversation,
             stream_tx,
           };
           let _ = agent_loop.run(&mut driver).await;
-          let _ = done_tx.send(driver.conversation.into_inner()).await;
+          let _ = done_tx.send(driver.messages).await;
         }),
         Err(_) => {
           let _ = done_tx.blocking_send(conversation);
@@ -516,11 +521,12 @@ impl App {
 }
 
 /// Drives [AgentLoop] for a single chat turn: it prompts the configured
-/// model, streams chunks to the UI thread and owns the turn's
-/// conversation, which is handed back once the loop finishes.
+/// model, streams chunks to the UI thread and caches the turn's messages
+/// (seeded from the app's history), which are handed back once the loop
+/// finishes.
 struct AppDriver {
   model: OpenAiCompatibleConfig,
-  conversation: UnsafeCell<Conversation>,
+  messages: Vec<OpenAiMessage>,
   stream_tx: mpsc::Sender<AgentMessageChunk>,
 }
 
@@ -529,11 +535,12 @@ impl AgentLoopDriver<()> for AppDriver {
     self.model.clone()
   }
 
-  fn conversation_mut(&self) -> &mut Conversation {
-    // SAFETY: the driver lives on the agent thread with its own
-    // single-threaded runtime, and the loop borrows the conversation
-    // transiently, one statement at a time.
-    unsafe { &mut *self.conversation.get() }
+  fn as_messages(&self) -> &[OpenAiMessage] {
+    &self.messages
+  }
+
+  fn handle_response(&mut self, response: ConversationMessage) {
+    self.messages.push(response.into());
   }
 
   fn tool_context(&self, _toolset: &Toolset<()>, _tool: &str) -> Result<(), anyhow::Error> {
