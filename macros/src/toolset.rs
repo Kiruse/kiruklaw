@@ -311,8 +311,8 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
   };
 
   let trait_methods = quote! {
-    fn name(&self) -> &'static str {
-      #namespace
+    fn name(&self) -> ::std::borrow::Cow<'_, str> {
+      ::std::borrow::Cow::Borrowed(#namespace)
     }
 
     fn tools(&self) -> Vec<::kiruklaw_agent_loop::tools::AgentToolDescriptor> {

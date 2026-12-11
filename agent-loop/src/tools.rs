@@ -1,10 +1,13 @@
-use std::{fmt::Debug, future::Future, pin::Pin};
+use std::borrow::Cow;
+use std::fmt::Debug;
+use std::future::Future;
+use std::pin::Pin;
 
 use serde_json::{Map, Value, json};
 
 pub trait AgentToolset<C = ()>: Send + Sync {
   /// Get this toolset's name.
-  fn name(&self) -> &'static str;
+  fn name(&self) -> Cow<'_, str>;
   /// Get a collection of this toolset's tools' descriptors. These
   /// descriptors will include the toolset's name as namespace.
   fn tools(&self) -> Vec<AgentToolDescriptor>;
@@ -15,7 +18,7 @@ pub trait AgentToolset<C = ()>: Send + Sync {
 
 pub trait AgentToolsetMut<C = ()>: Send + Sync {
   /// Get this toolset's name.
-  fn name(&self) -> &'static str;
+  fn name(&self) -> Cow<'_, str>;
   /// Get a collection of this toolset's tools' descriptors. These
   /// descriptors will include the toolset's name as namespace.
   fn tools(&self) -> Vec<AgentToolDescriptor>;
@@ -30,7 +33,7 @@ pub enum Toolset<C = ()> {
 }
 
 impl<C> Toolset<C> {
-  pub fn name(&self) -> &'static str {
+  pub fn name(&self) -> Cow<'_, str> {
     match self {
       Self::Immutable(t) => t.name(),
       Self::Mutable(t) => t.name(),
