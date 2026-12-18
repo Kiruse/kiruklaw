@@ -480,6 +480,78 @@ async fn hidden_tool_trait_impl() {
 }
 
 #[tokio::test]
+async fn hidden_toolset_inherent_impl() {
+  #[derive(Clone, Default)]
+  struct LegacyTools;
+  #[toolset(hidden)]
+  impl LegacyTools {
+    /// Adds two numbers.
+    async fn add(&self, a: i64, b: i64) -> Result<String, anyhow::Error> {
+      Ok(format!("{}", a + b))
+    }
+
+    /// Greets a person.
+    async fn greet(&self, name: String) -> Result<String, anyhow::Error> {
+      Ok(format!("hi {}", name))
+    }
+  }
+  let t = LegacyTools;
+  assert_eq!(t.name(), "legacy_tools");
+  // hidden: no tools advertised
+  assert!(t.tools().is_empty());
+  // but still callable for backwards compatibility
+  assert_eq!(
+    t.handle((), "add", r#"{"a": 1, "b": 2}"#.to_string()).await,
+    "3"
+  );
+  assert_eq!(
+    t.handle((), "greet", r#"{"name": "x"}"#.to_string()).await,
+    "hi x"
+  );
+  assert_eq!(
+    t.handle((), "unknown", r#"{}"#.to_string()).await,
+    "Error: unknown tool unknown"
+  );
+}
+
+#[tokio::test]
+async fn hidden_toolset_trait_impl() {
+  #[derive(Clone, Default)]
+  struct LegacyMutTools;
+  #[toolset(hidden)]
+  impl AgentToolsetMut for LegacyMutTools {
+    /// Increments the counter.
+    async fn increment(&mut self, amount: u64) -> Result<String, anyhow::Error> {
+      Ok(format!("{}", amount))
+    }
+  }
+  let mut t = LegacyMutTools;
+  assert!(t.tools().is_empty());
+  assert_eq!(
+    t.handle((), "increment", r#"{"amount": 5}"#.to_string()).await,
+    "5"
+  );
+}
+
+#[tokio::test]
+async fn hidden_toolset_combined_with_other_attrs() {
+  #[derive(Clone, Default)]
+  struct ToolsLegacyCombo;
+  #[toolset(hidden, strip_prefix = "tools")]
+  impl ToolsLegacyCombo {
+    /// Lists items.
+    async fn list(&self) -> Result<String, anyhow::Error> {
+      Ok("listed".to_string())
+    }
+  }
+  let t = ToolsLegacyCombo;
+  assert_eq!(t.name(), "legacy_combo");
+  assert_eq!(ToolsLegacyCombo::ID, "legacy_combo");
+  assert!(t.tools().is_empty());
+  assert_eq!(t.handle((), "list", r#"{}"#.to_string()).await, "listed");
+}
+
+#[tokio::test]
 async fn tool_alias_method() {
   #[derive(Clone, Default)]
   struct AliasTools;

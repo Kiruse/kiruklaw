@@ -39,6 +39,12 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// allows turning receiver methods into stateful or configurable
 /// tools.
 ///
+/// The optional `hidden` flag (`#[toolset(hidden)]`) omits all tools
+/// from the generated `tools()` (which effectively returns an empty
+/// vector) while `handle()` keeps working. This is intended for
+/// deprecated toolsets that only still exist for backwards
+/// compatibility with old recorded tool calls.
+///
 /// **Example:**
 ///
 /// ```ignore

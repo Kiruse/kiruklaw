@@ -13,6 +13,7 @@ struct ToolsetAttrs {
   casing: Casing,
   strip_prefix: Option<(String, Span)>,
   strip_suffix: Option<(String, Span)>,
+  hidden: bool,
 }
 
 impl syn::parse::Parse for ToolsetAttrs {
@@ -20,6 +21,7 @@ impl syn::parse::Parse for ToolsetAttrs {
     let mut casing = None;
     let mut strip_prefix = None;
     let mut strip_suffix = None;
+    let mut hidden = false;
     while !input.is_empty() {
       let ident: Ident = input.parse()?;
       match ident.to_string().as_str() {
@@ -40,11 +42,20 @@ impl syn::parse::Parse for ToolsetAttrs {
             strip_suffix = Some(value);
           }
         }
+        "hidden" => {
+          if input.peek(syn::Token![=]) {
+            return Err(syn::Error::new(
+              ident.span(),
+              "`hidden` does not take a value",
+            ));
+          }
+          hidden = true;
+        }
         other => {
           return Err(syn::Error::new(
             ident.span(),
             format!(
-              "expected `casing`, `strip_prefix`, or `strip_suffix`, found `{other}`"
+              "expected `casing`, `strip_prefix`, `strip_suffix`, or `hidden`, found `{other}`"
             ),
           ));
         }
@@ -58,6 +69,7 @@ impl syn::parse::Parse for ToolsetAttrs {
       casing: casing.unwrap_or(Casing::Snake),
       strip_prefix,
       strip_suffix,
+      hidden,
     })
   }
 }
@@ -69,6 +81,7 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
     casing,
     strip_prefix,
     strip_suffix,
+    hidden,
   } = match syn::parse(attr) {
     Ok(a) => a,
     Err(e) => return e.to_compile_error().into(),
@@ -310,13 +323,18 @@ pub(crate) fn toolset(attr: TokenStream, item: TokenStream) -> TokenStream {
     false => quote! { &'__kh mut self },
   };
 
+  let tools_body = match hidden {
+    true  => quote! { Vec::new() },
+    false => quote! { vec![#(#descriptors),*] },
+  };
+
   let trait_methods = quote! {
     fn name(&self) -> ::std::borrow::Cow<'_, str> {
       ::std::borrow::Cow::Borrowed(#namespace)
     }
 
     fn tools(&self) -> Vec<::kiruklaw_agent_loop::tools::AgentToolDescriptor> {
-      vec![#(#descriptors),*]
+      #tools_body
     }
 
     fn handle<'__kh>(
